@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use oracle::catalog::{Catalog, EntityDef, EntityKind, is_base58_key};
 use oracle::intent::templates::{
-    DefaultMeasure, DimensionPhrase, ImpliedFilter, MeasurePhrase, PhraseTables, TEMPLATES, TemplateDef,
+    COMPANION_DIMENSIONS, CompanionDimension, DefaultMeasure, DimensionPhrase, ImpliedFilter, MeasurePhrase,
+    PhraseTables, TEMPLATES, TemplateDef,
 };
 use oracle::intent::*;
 use oracle::spec::guard::{SpecLimits, validate};
@@ -249,6 +250,160 @@ fn default_measures_must_exist_fit_and_cover_every_dimension_phrase() {
     assert!(r.contains("unknown dimension"), "{r}");
     let (_, r) = dimension_of(with_defaults(&|v| v.push(v[0])).unwrap_err());
     assert!(r.contains("twice"), "{r}");
+}
+
+#[test]
+fn companions_must_be_real_unparameterised_on_every_table_and_unchained() {
+    assert_eq!(COMPANION_DIMENSIONS, [CompanionDimension { dimension: "tx_signature", companion: "slot" }]);
+    let with = |f: &dyn Fn(&mut Vec<CompanionDimension>)| {
+        let mut t = PhraseTables::builtin();
+        f(&mut t.companions);
+        build(t)
+    };
+    let reason = |e: IntentError| match e {
+        IntentError::BadCompanion { dimension, reason } => (dimension, reason),
+        other => panic!("{other:?}"),
+    };
+    let c = |dimension, companion| CompanionDimension { dimension, companion };
+    let (d, r) = reason(with(&|v| v.push(c("nope", "slot"))).unwrap_err());
+    assert_eq!((d.as_str(), r.as_str()), ("nope", "unknown dimension"));
+    assert!(reason(with(&|v| v.push(c("mint", "nope"))).unwrap_err()).1.contains("unknown companion"));
+    assert!(reason(with(&|v| v.push(c("mint", "mint"))).unwrap_err()).1.contains("its own companion"));
+    assert!(reason(with(&|v| v.push(c("mint", "slot_bucket"))).unwrap_err()).1.contains("parameter"));
+    // `mint` is on token_transfers only: a companion on another table could not be grouped with it.
+    assert!(reason(with(&|v| v.push(c("mint", "tx_status"))).unwrap_err()).1.contains("not on token_transfers"));
+    // tx_signature is on three tables; program on one.
+    assert!(reason(with(&|v| v[0].companion = "program").unwrap_err()).1.contains("not on transactions"));
+    assert!(reason(with(&|v| v.push(v[0])).unwrap_err()).1.contains("twice"));
+    assert!(reason(with(&|v| v.push(c("slot", "leader"))).unwrap_err()).1.contains("not on transactions"));
+    let (d, r) = reason(with(&|v| v.push(c("mint", "tx_signature"))).unwrap_err());
+    assert_eq!(d, "mint");
+    assert!(r.contains("companion tx_signature has a companion of its own"), "{r}");
+    // A valid extra one is honoured.
+    let i = build({
+        let mut t = PhraseTables::builtin();
+        t.companions.push(c("mint", "slot"));
+        t
+    })
+    .unwrap();
+    let m = matched(&i, "top mints");
+    assert_eq!(m.spec.group_by.iter().map(|g| g.dimension.as_str()).collect::<Vec<_>>(), ["mint", "slot"]);
+    // Without the built-in one, a transaction grouping is the signature alone.
+    let i = build(with_companions_cleared()).unwrap();
+    let m = matched(&i, "top transactions");
+    assert_eq!(m.spec.group_by.iter().map(|g| g.dimension.as_str()).collect::<Vec<_>>(), ["tx_signature"]);
+}
+
+fn with_companions_cleared() -> PhraseTables {
+    let mut t = PhraseTables::builtin();
+    t.companions.clear();
+    t
+}
+
+#[test]
+fn transaction_phrases_are_in_both_tables_and_the_template_decides() {
+    let t = PhraseTables::builtin();
+    for p in ["transaction", "transactions", "txs", "signatures"] {
+        assert!(t.dimensions.iter().any(|d| d.phrase == p && d.dimension == "tx_signature"), "{p}");
+    }
+    for (p, m) in [
+        ("fee", "fee_total_lamports"),
+        ("compute units", "compute_units_total"),
+        ("compute", "compute_units_total"),
+        ("total compute units", "compute_units_total"),
+    ] {
+        assert!(t.measures.iter().any(|x| x.phrase == p && x.measure == m && x.implied.is_none()), "{p}");
+    }
+    assert!(t.default_measures.contains(&DefaultMeasure { dimension: "tx_signature", measure: "fee_total_lamports" }));
+    let i = interpreter();
+    // As a dimension after `top`, as a measure on its own.
+    assert_eq!(matched(&i, "top transactions").spec.group_by[0].dimension, "tx_signature");
+    assert_eq!(matched(&i, "transactions").spec.measures, ["tx_count"]);
+    assert_eq!(matched(&i, "transactions by status").spec.group_by[0].dimension, "tx_status");
+    assert_eq!(matched(&i, "txs by status").spec.measures, ["tx_count"]);
+    // As a dimension at the end of `by_dimension`.
+    let m = matched(&i, "instructions by transaction");
+    assert_eq!((m.template_id, m.spec.group_by[0].dimension.as_str()), (TemplateId::ByDimension, "tx_signature"));
+}
+
+/// The flow of the design, end to end except LENS: the phrase, the spec,
+/// the guard and the one statement it compiles to, ties included.
+#[test]
+fn top_transactions_by_fee_compiles_to_one_select_with_deterministic_ties() {
+    use oracle::spec::compile::compile;
+    use oracle::spec::{GroupBy, Order, Direction, SlotWindow};
+    let i = interpreter();
+    let m = matched(&i, "top 10 transactions by fee in the last hour");
+    assert_eq!(m.template_id, TemplateId::TopN);
+    assert_eq!(
+        m.spec,
+        QuerySpec {
+            measures: vec!["fee_total_lamports".into()],
+            group_by: vec![
+                GroupBy { dimension: "tx_signature".into(), bucket_width: None },
+                GroupBy { dimension: "slot".into(), bucket_width: None },
+            ],
+            filters: vec![],
+            window: Window::LastSlots(9_000),
+            order_by: vec![Order { target: "fee_total_lamports".into(), direction: Direction::Desc }],
+            limit: Some(10),
+            as_of_slot: None,
+        }
+    );
+    let valid = validate(&m.spec, i.catalog(), &i.limits()).unwrap();
+    let compiled = compile(&valid, i.catalog(), SlotWindow::new(1_000, 9_999)).unwrap();
+    assert_eq!(
+        compiled.sql,
+        "SELECT tx_signature AS \"tx_signature\", slot AS \"slot\", \
+         CAST(SUM(CAST(fee AS DECIMAL(38, 0))) AS VARCHAR) AS \"fee_total_lamports\" \
+         FROM solana.transactions WHERE slot >= 1000 AND slot <= 9999 \
+         GROUP BY tx_signature, slot \
+         ORDER BY SUM(CAST(fee AS DECIMAL(38, 0))) DESC NULLS LAST, tx_signature ASC NULLS LAST, slot ASC NULLS LAST \
+         LIMIT 11"
+    );
+    // The answer's columns say what links: the signature, and the slot it opens at.
+    let hints: Vec<(&str, Option<&str>)> =
+        compiled.columns.iter().map(|c| (c.name, c.entity.map(|e| e.as_str()))).collect();
+    assert_eq!(
+        hints,
+        [("tx_signature", Some("tx_signature")), ("slot", Some("slot")), ("fee_total_lamports", None)]
+    );
+    assert!(compiled.warnings.iter().any(|w| w.contains("20000 slots")), "{:?}", compiled.warnings);
+
+    // Compute units and instructions read their own tables, with the same tie order.
+    for (q, table, key) in [
+        ("top 10 transactions by compute units in the last 1000 slots", "solana.transactions", "SUM(CAST(compute_units_consumed AS DECIMAL(38, 0))) DESC"),
+        ("top 10 transactions by instructions in the last 5000 slots", "solana.instructions", "COUNT(*) DESC"),
+        ("top 10 transactions by volume for wsol in the last hour", "solana.token_transfers", "SUM(CAST(amount_raw AS DECIMAL(38, 0))) DESC"),
+    ] {
+        let m = matched(&i, q);
+        let valid = validate(&m.spec, i.catalog(), &i.limits()).unwrap();
+        let sql = compile(&valid, i.catalog(), SlotWindow::new(1_000, 1_999)).unwrap().sql;
+        assert!(sql.contains(&format!("FROM {table} ")), "{q}: {sql}");
+        assert!(
+            sql.contains(&format!("ORDER BY {key} NULLS LAST, tx_signature ASC NULLS LAST, slot ASC NULLS LAST LIMIT 11")),
+            "{q}: {sql}"
+        );
+    }
+}
+
+#[test]
+fn a_time_window_too_long_for_a_transaction_grouping_is_rejected_with_the_limit() {
+    // 100 ms slots: an hour is 36 000 slots.
+    let i = Interpreter::new(catalog(), 100, 1_000).unwrap();
+    let (code, message) = rejected(&i, "top 10 transactions by fee in the last hour");
+    assert_eq!(code, RejectCode::Window);
+    assert!(message.contains("covers 36000 slots"), "{message}");
+    assert!(message.contains("at most 20000"), "{message}");
+    assert!(message.ends_with(RejectCode::Window.hint().unwrap()), "{message}");
+    // At 400 ms the same question fits; 3 hours does not.
+    let i = interpreter();
+    assert!(matches!(i.interpret("top 10 transactions by fee in the last hour"), Interpretation::Matched(_)));
+    let (code, message) = rejected(&i, "top 10 transactions by fee in the last 3 hours");
+    assert_eq!(code, RejectCode::Window);
+    assert!(message.contains("covers 27000 slots"), "{message}");
+    // The same window without a transaction grouping is fine.
+    assert!(matches!(i.interpret("total fees in the last 3 hours"), Interpretation::Matched(_)));
 }
 
 #[test]

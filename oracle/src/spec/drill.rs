@@ -1,8 +1,8 @@
 //! Drill-through: the rows behind one row of an answer.
 //!
 //! A [`SpecAnswer`](super::SpecAnswer) is aggregates: "mint M, 412
-//! transfers". It names no transaction, because no dimension is one. A
-//! drill is how a client gets from that row to the things it counted: it
+//! transfers". It names no transaction unless it is grouped by
+//! `tx_signature`. A drill is how a client gets from that row to the things it counted: it
 //! sends the spec back with the row's group-by values, and receives the
 //! newest underlying rows of the spec's table, each carrying the `slot`
 //! (and, for every table but `slots`, the `tx_signature`) that opens a
@@ -81,7 +81,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{Catalog, DimExpr, Dimension, EntityHint, MAX_SLOT, Pred, Table, ValueRule, is_base58_key};
+use crate::catalog::{
+    Catalog, DimExpr, Dimension, EntityHint, MAX_SLOT, Pred, Table, ValueRule, is_base58_key, is_base58_signature,
+};
 
 use super::compile::{row_conditions, self_check};
 use super::guard::{self, ValidSpec, echo};
@@ -227,6 +229,7 @@ pub fn row_condition(d: &Dimension, table: Table, width: Option<u64>, value: &Va
     let literal = |v: &str| -> Result<String, SpecError> {
         match d.values {
             ValueRule::Base58Key if is_base58_key(v) => Ok(format!("'{v}'")),
+            ValueRule::Signature if is_base58_signature(v) => Ok(format!("'{v}'")),
             ValueRule::Enum(values) => values
                 .iter()
                 .find(|m| **m == v)
@@ -485,6 +488,10 @@ mod tests {
         assert_eq!(one("ix_count", "ix_decoded", None, json!("decoded")), "instruction_type IS NOT NULL");
         assert_eq!(one("tx_count", "slot", None, json!(1_234)), "slot = 1234");
         assert_eq!(one("tx_count", "slot_bucket", Some(100), json!(12)), "slot >= 1200 AND slot <= 1299");
+        let sig = bs58::encode([5u8; 64]).into_string();
+        for m in ["fee_total_lamports", "ix_count", "transfer_count"] {
+            assert_eq!(one(m, "tx_signature", None, json!(sig)), format!("tx_signature = '{sig}'"), "{m}");
+        }
     }
 
     #[test]
@@ -498,6 +505,9 @@ mod tests {
         assert_eq!(bad("tx_count", "tx_status", None, json!("FAILED")), "row.tx_status");
         assert_eq!(bad("ix_count", "ix_level", None, json!("outer")), "row.ix_level");
         assert_eq!(bad("tx_count", "slot", None, json!("12")), "row.slot");
+        assert_eq!(bad("tx_count", "tx_signature", None, json!(KEY)), "row.tx_signature");
+        assert_eq!(bad("tx_count", "tx_signature", None, json!("x' OR '1'='1")), "row.tx_signature");
+        assert_eq!(bad("tx_count", "tx_signature", None, Value::Null), "row.tx_signature");
         assert_eq!(bad("tx_count", "slot", None, json!(-1)), "row.slot");
         assert_eq!(bad("tx_count", "slot_bucket", Some(100), json!(u64::MAX)), "row.slot_bucket");
         assert_eq!(bad("tx_count", "slot_bucket", Some(100), json!("12")), "row.slot_bucket");

@@ -15,7 +15,7 @@
 //!
 //! | File              | Holds                                                         |
 //! |-------------------|---------------------------------------------------------------|
-//! | `mod.rs`          | [`Decoder`], [`DecodeResult`], [`DecoderRegistry`], [`RegistryMetrics`] |
+//! | `mod.rs`          | [`Decoder`], [`DecodeResult`], [`DecoderRegistry`], [`RegistryMetrics`], [`DecoderMetricsSnapshot`] |
 //! | [`discriminant`]  | [`Discriminant`]: the 8-byte Anchor instruction prefix         |
 //! | [`spl_token`]     | [`SplTokenDecoder`]: SPL Token and Token-2022                  |
 //! | [`anchor`]        | [`AnchorDecoder`]: any Anchor program, given its IDL           |
@@ -26,6 +26,10 @@
 //! Token, Token-2022, System, Memo v2 and v1); it is what the ingestor uses
 //! unless given a registry of its own.
 //!
+//! [`RegistryMetrics`] counts the registry's outcomes as a whole and, per
+//! decoder ([`Decoder::name`]), what it decoded and what it claimed and
+//! failed on ([`RegistryMetrics::per_decoder`]).
+//!
 //! Most programs on chain have no decoder registered; their instructions are
 //! counted as [`no_decoder_found`](RegistryMetricsSnapshot::no_decoder_found)
 //! and left undecoded. A decoder that claims an instruction and then fails
@@ -33,9 +37,9 @@
 //! [`decode_error`](RegistryMetricsSnapshot::decode_errors): either the data
 //! is malformed (possible in failed transactions) or the decoder is wrong.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
@@ -67,7 +71,9 @@ pub struct DecodeResult {
     /// (`"initialize_pool"`).
     pub instruction_type: String,
     /// Goes to [`DeepAnaInstruction::decoded_data`]: the instruction's
-    /// arguments as a JSON object.
+    /// arguments as a JSON object. The System and Memo decoders add the
+    /// instruction's accounts to it, each under its role (`source`,
+    /// `destination`).
     pub decoded_data: Value,
     /// The token movement the instruction makes, for the instructions that
     /// move tokens between accounts. `block_time` is left `None`: the
@@ -89,6 +95,13 @@ pub trait Decoder: Send + Sync {
     /// Base58 id of the program this decoder handles; the registry files the
     /// decoder under it.
     fn program_id(&self) -> &str;
+
+    /// What the decoder is called in [`RegistryMetrics::per_decoder`]:
+    /// `"system"`, `"memo"`, `"spl_token"`. Defaults to the program id.
+    /// Decoders registered under the same name share one pair of counters.
+    fn name(&self) -> &str {
+        self.program_id()
+    }
 
     /// Whether this decoder recognises `data` sent to `program_id`. Cheap:
     /// it looks at the instruction tag only and does not validate the body.
@@ -148,6 +161,46 @@ pub struct RegistryMetrics {
     no_decoder_found: AtomicU64,
     decode_errors: AtomicU64,
     token_transfers_produced: AtomicU64,
+    /// By [`Decoder::name`]. An entry is added when a decoder is registered,
+    /// so a decoder that has seen nothing still reports zeros.
+    per_decoder: RwLock<BTreeMap<String, Arc<DecoderCounters>>>,
+}
+
+/// What one decoder did with the instructions it claimed.
+#[derive(Debug, Default)]
+struct DecoderCounters {
+    decoded: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl DecoderCounters {
+    fn snapshot(&self) -> DecoderMetricsSnapshot {
+        DecoderMetricsSnapshot {
+            decoded: self.decoded.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A point-in-time copy of one decoder's counters. Across all decoders,
+/// `decoded` adds up to [`RegistryMetricsSnapshot::successful_decodes`] and
+/// `errors` to [`RegistryMetricsSnapshot::decode_errors`], less the
+/// instructions whose data was not base58 (no decoder was asked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecoderMetricsSnapshot {
+    /// Instructions the decoder claimed and decoded.
+    pub decoded: u64,
+    /// Instructions the decoder claimed and then failed on.
+    pub errors: u64,
+}
+
+impl DecoderMetricsSnapshot {
+    /// `decoded / (decoded + errors)`. `None` before the decoder claimed
+    /// anything.
+    pub fn decode_success_rate(&self) -> Option<f64> {
+        let claimed = self.decoded + self.errors;
+        (claimed > 0).then(|| self.decoded as f64 / claimed as f64)
+    }
 }
 
 /// A point-in-time copy of [`RegistryMetrics`].
@@ -183,6 +236,28 @@ impl RegistryMetrics {
         }
     }
 
+    /// The counters of the decoder named `name` ([`Decoder::name`]), or
+    /// `None` when no decoder of that name was registered.
+    pub fn decoder(&self, name: &str) -> Option<DecoderMetricsSnapshot> {
+        let per_decoder = self.per_decoder.read().unwrap_or_else(PoisonError::into_inner);
+        per_decoder.get(name).map(|counters| counters.snapshot())
+    }
+
+    /// Every registered decoder's counters, by [`Decoder::name`].
+    pub fn per_decoder(&self) -> BTreeMap<String, DecoderMetricsSnapshot> {
+        let per_decoder = self.per_decoder.read().unwrap_or_else(PoisonError::into_inner);
+        per_decoder
+            .iter()
+            .map(|(name, counters)| (name.clone(), counters.snapshot()))
+            .collect()
+    }
+
+    /// The counters for decoders named `name`, created on first use.
+    fn counters_for(&self, name: &str) -> Arc<DecoderCounters> {
+        let mut per_decoder = self.per_decoder.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(per_decoder.entry(name.to_owned()).or_default())
+    }
+
     fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -197,8 +272,15 @@ impl RegistryMetrics {
 pub struct DecoderRegistry {
     /// Keyed by base58 program id. Several decoders may share a program;
     /// they are asked in registration order.
-    decoders: HashMap<String, Vec<Box<dyn Decoder>>>,
+    decoders: HashMap<String, Vec<Registered>>,
     metrics: Arc<RegistryMetrics>,
+}
+
+/// A decoder and its counters, looked up once at registration so decoding
+/// takes no lock.
+struct Registered {
+    decoder: Box<dyn Decoder>,
+    counters: Arc<DecoderCounters>,
 }
 
 impl std::fmt::Debug for DecoderRegistry {
@@ -258,10 +340,11 @@ impl DecoderRegistry {
     /// Adds `decoder` under its [`Decoder::program_id`], after any decoders
     /// already registered for that program.
     pub fn register(&mut self, decoder: Box<dyn Decoder>) -> &mut Self {
+        let counters = self.metrics.counters_for(decoder.name());
         self.decoders
             .entry(decoder.program_id().to_owned())
             .or_default()
-            .push(decoder);
+            .push(Registered { decoder, counters });
         self
     }
 
@@ -308,9 +391,9 @@ impl DecoderRegistry {
         let data = instruction_data(instruction).inspect_err(|_| {
             RegistryMetrics::bump(&metrics.decode_errors);
         })?;
-        let Some(decoder) = candidates
+        let Some(Registered { decoder, counters }) = candidates
             .iter()
-            .find(|decoder| decoder.can_decode(&instruction.program_id, &data))
+            .find(|registered| registered.decoder.can_decode(&instruction.program_id, &data))
         else {
             RegistryMetrics::bump(&metrics.no_decoder_found);
             return Ok(None);
@@ -318,6 +401,7 @@ impl DecoderRegistry {
         match decoder.decode(instruction, account_keys) {
             Ok(result) => {
                 RegistryMetrics::bump(&metrics.successful_decodes);
+                RegistryMetrics::bump(&counters.decoded);
                 if result.token_transfer.is_some() {
                     RegistryMetrics::bump(&metrics.token_transfers_produced);
                 }
@@ -325,6 +409,7 @@ impl DecoderRegistry {
             }
             Err(err) => {
                 RegistryMetrics::bump(&metrics.decode_errors);
+                RegistryMetrics::bump(&counters.errors);
                 Err(err)
             }
         }

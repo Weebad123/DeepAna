@@ -128,6 +128,13 @@ impl Decoder for SplTokenDecoder {
         }
     }
 
+    fn name(&self) -> &str {
+        match self.program {
+            TokenProgram::SplToken => "spl_token",
+            TokenProgram::Token2022 => "token_2022",
+        }
+    }
+
     fn can_decode(&self, program_id: &str, data: &[u8]) -> bool {
         program_id == self.program_id() && data.first().is_some_and(|&tag| self.knows_tag(tag))
     }

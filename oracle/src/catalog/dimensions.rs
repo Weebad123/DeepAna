@@ -3,6 +3,7 @@
 //! | id                  | table           | expression                                       | values      |
 //! |---------------------|-----------------|--------------------------------------------------|-------------|
 //! | `slot`              | any             | `slot`                                           | slot range  |
+//! | `tx_signature`      | transactions, instructions, token_transfers | `tx_signature`         | signature   |
 //! | `slot_bucket`       | any             | `CAST(slot AS BIGINT) / {width}`                 | bucket width|
 //! | `leader`            | slots           | `COALESCE(leader, 'unknown')`                    | base58 key  |
 //! | `tx_status`         | transactions    | `status`                                         | enum        |
@@ -32,24 +33,34 @@
 //!   definition's own constant, a key only once it is proven base58
 //!   (alphanumeric), a slot only once it is parsed as a number.
 //! * There are no hour or day dimensions: windows are measured in slots.
+//! * **`tx_signature` groups one row per transaction**, so its groups are
+//!   as many as the window's transactions. A query grouped by it reads at
+//!   most [`MAX_TX_SIGNATURE_WINDOW_SLOTS`] slots (`spec/guard.rs`). Its
+//!   filter values are 64-byte base58 signatures ([`ValueRule::Signature`]).
 //! * **`entity`** says what a dimension's values *are*, so a client can turn
 //!   them into links without guessing from a column name or a value's shape
 //!   ([`EntityHint`]). It is set only where every value that is not a
 //!   placeholder opens as that thing: `mint`, `program`, `token_program`
 //!   and `slot`. An owner or a leader is a wallet or a validator, which
-//!   ORACLE has no report for, so theirs is `None`.
+//!   ORACLE has no report for, so theirs is `None`. `tx_signature`'s hint is
+//!   `tx_signature`, and only a dimension of signature values may carry it.
 
 use serde::Serialize;
 use thiserror::Error;
 
 use super::{
     CatalogError, ColType, MAX_SLOT, Pred, Table, bad, check_text, check_warnings, column_of, expect_type,
-    is_base58_key, is_safe_literal,
+    is_base58_key, is_base58_signature, is_safe_literal,
 };
 
 /// Widest `slot_bucket`: about a day at 400 ms a slot, matching
 /// `ORACLE_BUCKET_SECS`' ceiling.
 pub const MAX_BUCKET_WIDTH_SLOTS: u64 = 216_000;
+
+/// Longest window a query grouped by `tx_signature` may read: about two
+/// hours at 400 ms a slot. Every transaction is its own group, so the window
+/// bounds how many groups LENS must build and sort.
+pub const MAX_TX_SIGNATURE_WINDOW_SLOTS: u64 = 20_000;
 
 /// What the values of an answer column are, for a client that links them.
 ///
@@ -102,6 +113,8 @@ impl EntityHint {
 pub enum ValueRule {
     /// A 32-byte base58 key.
     Base58Key,
+    /// A 64-byte base58 transaction signature.
+    Signature,
     /// One of these, sorted.
     Enum(&'static [&'static str]),
     Bool,
@@ -116,6 +129,7 @@ impl ValueRule {
     pub fn expected(&self) -> String {
         match self {
             Self::Base58Key => "a 32-byte base58 address".to_owned(),
+            Self::Signature => "a 64-byte base58 transaction signature".to_owned(),
             Self::Enum(values) => format!("one of: {}", values.join(", ")),
             Self::Bool => "true or false".to_owned(),
             Self::SlotRange => format!("a slot N or a range LO..=HI, each at most {MAX_SLOT}"),
@@ -147,6 +161,9 @@ fn parse_slot_range(value: &str) -> Option<(u64, u64)> {
 #[serde(rename_all = "snake_case")]
 pub enum DimTable {
     One(Table),
+    /// Exactly these tables: at least two and not all four, in
+    /// [`Table::ALL`] order.
+    Tables(&'static [Table]),
     /// Every table: only for columns all four carry.
     Any,
 }
@@ -155,6 +172,7 @@ impl DimTable {
     pub fn includes(self, table: Table) -> bool {
         match self {
             Self::One(t) => t == table,
+            Self::Tables(ts) => ts.contains(&table),
             Self::Any => true,
         }
     }
@@ -162,6 +180,7 @@ impl DimTable {
     pub fn tables(self) -> Vec<Table> {
         match self {
             Self::One(t) => vec![t],
+            Self::Tables(ts) => ts.to_vec(),
             Self::Any => Table::ALL.to_vec(),
         }
     }
@@ -270,6 +289,13 @@ impl Dimension {
                     Err(bad_value())
                 }
             }
+            (ValueRule::Signature, _) => {
+                if is_base58_signature(value) {
+                    Ok(format!("{col} = '{value}'"))
+                } else {
+                    Err(bad_value())
+                }
+            }
             (ValueRule::Enum(values), expr) => {
                 // Render the definition's constant, not the input.
                 let member = *values.iter().find(|v| **v == value).ok_or_else(bad_value)?;
@@ -327,11 +353,12 @@ impl Dimension {
         check_warnings(item, self.warnings)?;
 
         // A hint must promise only what the values can keep: an address hint
-        // needs values proven to be addresses, a slot hint slot numbers.
+        // needs values proven to be addresses, a slot hint slot numbers, a
+        // signature hint signatures.
         match self.entity {
             None => {}
-            Some(EntityHint::TxSignature) => {
-                return Err(bad(item, "no dimension holds transaction signatures"));
+            Some(EntityHint::TxSignature) if self.values != ValueRule::Signature => {
+                return Err(bad(item, "entity tx_signature needs signature values"));
             }
             Some(h) if h.is_address() && self.values != ValueRule::Base58Key => {
                 return Err(bad(item, format!("entity {} needs base58 key values", h.as_str())));
@@ -340,6 +367,15 @@ impl Dimension {
                 return Err(bad(item, "entity slot needs slot values"));
             }
             Some(_) => {}
+        }
+
+        if let DimTable::Tables(ts) = self.table {
+            if ts.len() < 2 || ts.len() >= Table::ALL.len() {
+                return Err(bad(item, "a table set names 2 or 3 tables; use One or Any otherwise"));
+            }
+            if !ts.windows(2).all(|w| w[0] < w[1]) {
+                return Err(bad(item, "a table set must be sorted and unique"));
+            }
         }
 
         let is_bucket = matches!(self.expr, DimExpr::SlotBucket(_));
@@ -369,7 +405,7 @@ impl Dimension {
                 DimExpr::Column(c) => {
                     let column = column_of(item, t, c)?;
                     match self.values {
-                        ValueRule::Base58Key | ValueRule::Enum(_) => {
+                        ValueRule::Base58Key | ValueRule::Signature | ValueRule::Enum(_) => {
                             expect_type(item, t, column, "Utf8", |ty| ty == ColType::Utf8)?;
                         }
                         ValueRule::Bool => expect_type(item, t, column, "Bool", |ty| ty == ColType::Bool)?,
@@ -430,7 +466,7 @@ impl Dimension {
     }
 }
 
-use DimTable::{Any, One};
+use DimTable::{Any, One, Tables};
 use Table::{Instructions, Slots, TokenTransfers, Transactions};
 
 /// The built-in dimensions.
@@ -460,6 +496,20 @@ pub const DIMENSIONS: &[Dimension] = &[
             "The window is snapped inward to whole buckets, so it may cover fewer slots than requested.",
         ],
         entity: None,
+    },
+    Dimension {
+        id: "tx_signature",
+        label: "Transaction",
+        description: "The transaction a row belongs to, by its first signature.",
+        table: Tables(&[Transactions, Instructions, TokenTransfers]),
+        expr: DimExpr::Column("tx_signature"),
+        values: ValueRule::Signature,
+        filterable: true,
+        parameterised: false,
+        warnings: &[
+            "One group per transaction: a query grouped by transaction reads at most 20000 slots.",
+        ],
+        entity: Some(EntityHint::TxSignature),
     },
     Dimension {
         id: "leader",
@@ -585,7 +635,16 @@ mod tests {
     fn entity_hints_are_set_where_every_value_opens_as_one() {
         let hinted: Vec<(&str, &str)> =
             DIMENSIONS.iter().filter_map(|d| d.entity.map(|e| (d.id, e.as_str()))).collect();
-        assert_eq!(hinted, vec![("slot", "slot"), ("program", "program"), ("token_program", "program"), ("mint", "mint")]);
+        assert_eq!(
+            hinted,
+            vec![
+                ("slot", "slot"),
+                ("tx_signature", "tx_signature"),
+                ("program", "program"),
+                ("token_program", "program"),
+                ("mint", "mint"),
+            ]
+        );
         for d in DIMENSIONS {
             d.validate().unwrap();
         }
@@ -594,6 +653,8 @@ mod tests {
         assert!(bad(EntityHint::Slot));
         assert!(bad(EntityHint::TxSignature));
         assert!(Dimension { entity: Some(EntityHint::TxSignature), ..*d("program") }.validate().is_err());
+        assert!(Dimension { entity: Some(EntityHint::Program), ..*d("tx_signature") }.validate().is_err());
+        assert!(Dimension { entity: Some(EntityHint::Slot), ..*d("tx_signature") }.validate().is_err());
         assert!(Dimension { entity: Some(EntityHint::TokenAccount), ..*d("program") }.validate().is_ok());
         assert_eq!(serde_json::to_value(EntityHint::TokenAccount).unwrap(), "token_account");
         for e in EntityHint::ALL {
@@ -677,6 +738,46 @@ mod tests {
             assert!(d("slot").filter_sql(v).is_err(), "{v:?}");
         }
         assert_eq!(d("slot").filter_sql("9223372036854775807").unwrap(), "slot = 9223372036854775807");
+    }
+
+    #[test]
+    fn the_transaction_dimension() {
+        let t = d("tx_signature");
+        assert_eq!((t.label, t.select_expr(None)), ("Transaction", "tx_signature".to_owned()));
+        for table in Table::ALL {
+            assert_eq!(t.table.includes(table), table != Slots, "{table}");
+            assert!(d("slot").table.includes(table), "{table}");
+        }
+        assert_eq!(t.table.tables(), [Transactions, Instructions, TokenTransfers]);
+        assert!(t.warnings.iter().any(|w| w.contains(&MAX_TX_SIGNATURE_WINDOW_SLOTS.to_string())));
+        let sig = bs58::encode([9u8; 64]).into_string();
+        assert_eq!(t.filter_sql(&sig).unwrap(), format!("tx_signature = '{sig}'"));
+        assert_eq!(
+            t.filter_any_sql(&[sig.as_str(), &"1".repeat(64)]).unwrap(),
+            format!("((tx_signature = '{sig}') OR (tx_signature = '{}'))", "1".repeat(64))
+        );
+        for v in [
+            "",
+            KEY,
+            &"1".repeat(63),
+            &bs58::encode([9u8; 65]).into_string(),
+            &format!("{sig}'"),
+            &format!("{sig} OR 1=1"),
+            &format!("{}0", &sig[1..]),
+        ] {
+            assert!(
+                matches!(t.filter_sql(v), Err(ValueError::BadValue { ref expected, .. }) if expected.contains("64-byte")),
+                "{v:?}"
+            );
+        }
+        // A table set is 2 or 3 tables, sorted.
+        let with = |ts: &'static [Table]| Dimension { table: Tables(ts), ..*t }.validate();
+        assert!(with(&[Transactions, Instructions]).is_ok());
+        assert!(with(&[Transactions]).is_err());
+        assert!(with(&[Instructions, Transactions]).is_err());
+        assert!(with(&[Transactions, Transactions]).is_err());
+        assert!(with(&[Slots, Transactions, Instructions, TokenTransfers]).is_err());
+        assert!(with(&[Slots, Transactions]).is_err(), "slots has no tx_signature column");
     }
 
     #[test]

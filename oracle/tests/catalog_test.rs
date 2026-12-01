@@ -88,6 +88,7 @@ fn the_measure_set_is_exactly_the_specified_one_sorted_by_id() {
         ids,
         [
             "compute_units_avg",
+            "compute_units_total",
             "fee_avg_lamports",
             "fee_total_lamports",
             "ix_count",
@@ -122,6 +123,23 @@ fn dimensions_are_sorted_and_found_by_id() {
     for d in c.dimensions() {
         assert_eq!(c.dimension(d.id), Some(d));
     }
+    assert_eq!(
+        ids,
+        [
+            "destination_owner",
+            "ix_decoded",
+            "ix_level",
+            "leader",
+            "mint",
+            "program",
+            "slot",
+            "slot_bucket",
+            "source_owner",
+            "token_program",
+            "tx_signature",
+            "tx_status",
+        ]
+    );
     assert_eq!(c.dimension("hour"), None, "decision 8: no time dimensions");
     assert_eq!(c.dimension("day"), None);
 }
@@ -141,6 +159,9 @@ fn the_specified_kinds_and_units() {
     assert_eq!(kind("ix_undecoded_count"), Count { filter: Some(Pred::IsNull("instruction_type")) });
     assert_eq!(unit("fee_total_lamports"), Unit::Lamports);
     assert_eq!(unit("compute_units_avg"), Unit::ComputeUnits);
+    assert_eq!(kind("compute_units_total"), SumDecimal { column: "compute_units_consumed", filter: None });
+    assert_eq!(unit("compute_units_total"), Unit::ComputeUnits);
+    assert_eq!(c.measure("compute_units_total").unwrap().table, Table::Transactions);
     assert_eq!(unit("tx_failure_ratio"), Unit::Ratio);
     assert_eq!(unit("transfer_volume_raw"), Unit::RawTokenAmount);
     assert_eq!(c.measure("transfer_volume_raw").unwrap().requires_dimension, Some("mint"));
@@ -227,6 +248,7 @@ fn every_dimension_points_at_real_columns_of_the_right_type_on_every_table_it_is
     for d in c.dimensions() {
         let tables = match d.table {
             DimTable::One(t) => vec![t],
+            DimTable::Tables(ts) => ts.to_vec(),
             DimTable::Any => Table::ALL.to_vec(),
         };
         for t in tables {
@@ -235,7 +257,7 @@ fn every_dimension_points_at_real_columns_of_the_right_type_on_every_table_it_is
                 (DimExpr::SlotBucket(_), ValueRule::BucketWidth) | (DimExpr::Column(_), ValueRule::SlotRange) => {
                     assert_eq!((column.ty, column.nullable), (ColType::U64, false), "{}", d.id);
                 }
-                (DimExpr::Column(_), ValueRule::Base58Key | ValueRule::Enum(_)) => {
+                (DimExpr::Column(_), ValueRule::Base58Key | ValueRule::Signature | ValueRule::Enum(_)) => {
                     assert_eq!(column.ty, ColType::Utf8, "{}", d.id);
                 }
                 (DimExpr::Coalesce(_, lit), ValueRule::Base58Key) => {
@@ -272,6 +294,7 @@ fn compatibility_follows_the_tables() {
         for d in c.dimensions() {
             let expected = match d.table {
                 DimTable::Any => true,
+                DimTable::Tables(ts) => ts.contains(&m.table),
                 DimTable::One(t) => t == m.table,
             };
             assert_eq!(c.compatible(m.id, d.id), expected, "{} × {}", m.id, d.id);
@@ -281,6 +304,12 @@ fn compatibility_follows_the_tables() {
     assert!(c.compatible("transfer_volume_raw", "mint"));
     assert!(!c.compatible("tx_count", "mint"));
     assert!(!c.compatible("transfer_count", "program"));
+    // The transaction dimension: on every table with a tx_signature column.
+    for m in ["tx_count", "fee_total_lamports", "compute_units_total", "ix_count", "transfer_volume_raw"] {
+        assert!(c.compatible(m, "tx_signature"), "{m}");
+        assert!(c.compatible(m, "slot"), "{m}");
+    }
+    assert!(!c.compatible("slot_count", "tx_signature"));
     assert!(!c.compatible("nope", "slot"));
     assert!(!c.compatible("tx_count", "nope"));
 }
@@ -333,6 +362,8 @@ fn table_columns_mirror_the_constants() {
 fn limits() {
     let l = catalog().limits();
     assert_eq!(l.max_bucket_width_slots, MAX_BUCKET_WIDTH_SLOTS);
+    assert_eq!(l.max_tx_signature_window_slots, MAX_TX_SIGNATURE_WINDOW_SLOTS);
+    assert_eq!(MAX_TX_SIGNATURE_WINDOW_SLOTS, 20_000);
     assert_eq!(l.max_slot, i64::MAX as u64);
     assert_eq!((l.max_entity_aliases, l.max_entity_name_len, l.max_extra_entities), (8, 64, 1024));
 }
@@ -577,6 +608,29 @@ fn bad_dimension_definitions() {
         "non-null",
     );
     assert_bad_definition(with_dimension(Dimension { label: "", ..dimension("mint") }), &i("mint"), "label");
+    // The transaction dimension's own rules.
+    assert_bad_definition(
+        with_dimension(Dimension { values: ValueRule::Base58Key, ..dimension("tx_signature") }),
+        &i("tx_signature"),
+        "entity tx_signature needs signature values",
+    );
+    assert_bad_definition(
+        with_dimension(Dimension { table: DimTable::Tables(&[Table::Transactions]), ..dimension("tx_signature") }),
+        &i("tx_signature"),
+        "2 or 3 tables",
+    );
+    assert_bad_definition(
+        with_dimension(Dimension {
+            table: DimTable::Tables(&[Table::TokenTransfers, Table::Transactions]),
+            ..dimension("tx_signature")
+        }),
+        &i("tx_signature"),
+        "sorted",
+    );
+    assert!(matches!(
+        with_dimension(Dimension { table: DimTable::Any, ..dimension("tx_signature") }).unwrap_err(),
+        CatalogError::UnknownColumn { ref column, .. } if column == "slots.tx_signature"
+    ));
 }
 
 #[test]

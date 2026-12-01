@@ -21,10 +21,17 @@
 //! | 9 | `filters[i].values[j]`      | passes the dimension's [`ValueRule`], not repeated                      |
 //! |10 | `measures[i]`               | a required dimension is grouped by, or filtered to exactly one value   |
 //! |11 | `window.*`                  | `last_slots` in `1..=max_slot_span`; a range within `0..=MAX_SLOT`, `from <= to`, at most `max_slot_span` slots |
+//! |11b| `window`                    | grouped by `tx_signature`: at most [`MAX_TX_SIGNATURE_WINDOW_SLOTS`] slots |
 //! |12 | `group_by[i].bucket_width`  | the window always holds at least one whole bucket (see below)          |
 //! |13 | `order_by`, `order_by[i].target` | at most [`MAX_ORDER_BY`]; each a requested measure or group-by dimension, not repeated |
 //! |14 | `limit`                     | `1..=max_rows`; absent means `max_rows`                                 |
 //! |15 | `as_of_slot`                | at most `MAX_SLOT`                                                      |
+//!
+//! Rule 11b: a `tx_signature` group is one transaction, so such a query has
+//! as many groups as its window has transactions. The window's length is
+//! known now for both shapes (`last_slots` can only come out shorter, when
+//! it reaches back past slot 0), so the bound is checked here, not after the
+//! snapshot.
 //!
 //! Rule 12: grouping by `slot_bucket` snaps the window inward to whole
 //! buckets. For a `range` the snap is known now, and must leave at least one
@@ -47,11 +54,15 @@
 //! that mean the same compile to the same statement.
 //!
 //! [`ValueRule`]: crate::catalog::ValueRule
+//! [`MAX_TX_SIGNATURE_WINDOW_SLOTS`]: crate::catalog::MAX_TX_SIGNATURE_WINDOW_SLOTS
 
-use crate::catalog::{Catalog, MAX_SLOT, Measure, Table};
+use crate::catalog::{Catalog, MAX_SLOT, MAX_TX_SIGNATURE_WINDOW_SLOTS, Measure, Table};
 use crate::config::{DEFAULT_MAX_ROWS, DEFAULT_MAX_SLOT_SPAN, OracleConfig};
 
 use super::{Direction, FilterOp, QuerySpec, SlotWindow, SpecError, Window};
+
+/// The dimension rule 11b bounds the window of.
+pub const TX_SIGNATURE_DIMENSION: &str = "tx_signature";
 
 /// Most measures in one spec.
 pub const MAX_MEASURES: usize = 8;
@@ -306,6 +317,23 @@ pub fn validate(spec: &QuerySpec, catalog: &Catalog, limits: &SpecLimits) -> Res
             if span > max_span {
                 return Err(invalid("window", format!("covers {span} slots, at most {max_span}")));
             }
+        }
+    }
+
+    // --- 11b: a transaction grouping reads a bounded window ---
+    if group_by.iter().any(|g| g.dimension == TX_SIGNATURE_DIMENSION) {
+        let slots = match spec.window {
+            Window::LastSlots(n) => n,
+            Window::Range { from_slot, to_slot } => to_slot - from_slot + 1,
+        };
+        if slots > MAX_TX_SIGNATURE_WINDOW_SLOTS {
+            return Err(invalid(
+                "window",
+                format!(
+                    "covers {slots} slots, but a query grouped by {TX_SIGNATURE_DIMENSION} reads at most \
+                     {MAX_TX_SIGNATURE_WINDOW_SLOTS}"
+                ),
+            ));
         }
     }
 

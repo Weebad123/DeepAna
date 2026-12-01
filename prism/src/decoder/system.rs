@@ -9,33 +9,42 @@
 //! make the decoder panic; bytes after the last field are ignored, as the
 //! runtime's own `limited_deserialize` ignores them.
 //!
-//! | Tag | Instruction              | Fields                                    | Accounts (by position)                                       |
-//! |-----|--------------------------|-------------------------------------------|--------------------------------------------------------------|
-//! | 0   | `CreateAccount`          | lamports, space, owner                    | source, new_account                                          |
-//! | 1   | `Assign`                 | owner                                     | account                                                      |
-//! | 2   | `Transfer`               | lamports                                  | source, destination                                          |
-//! | 3   | `CreateAccountWithSeed`  | base, seed, lamports, space, owner        | source, new_account, [base_account]                          |
-//! | 4   | `AdvanceNonceAccount`    |                                           | nonce_account, recent_blockhashes_sysvar, [nonce_authority]  |
-//! | 5   | `WithdrawNonceAccount`   | lamports                                  | nonce_account, destination, recent_blockhashes_sysvar, rent_sysvar, [nonce_authority] |
-//! | 6   | `InitializeNonceAccount` | authorized                                | nonce_account, recent_blockhashes_sysvar, rent_sysvar        |
-//! | 7   | `AuthorizeNonceAccount`  | authorized                                | nonce_account, [nonce_authority]                             |
-//! | 8   | `Allocate`               | space                                     | account                                                      |
-//! | 9   | `AllocateWithSeed`       | base, seed, space, owner                  | account, [base_account]                                      |
-//! | 10  | `AssignWithSeed`         | base, seed, owner                         | account, [base_account]                                      |
-//! | 11  | `TransferWithSeed`       | lamports, from_seed, from_owner           | source, source_base, destination                             |
-//! | 12  | `UpgradeNonceAccount`    |                                           | nonce_account                                                |
+//! | Tag | Instruction                 | Fields                             | Accounts (by position)                                       |
+//! |-----|-----------------------------|------------------------------------|--------------------------------------------------------------|
+//! | 0   | `CreateAccount`             | lamports, space, owner             | source, new_account                                          |
+//! | 1   | `Assign`                    | owner                              | account                                                      |
+//! | 2   | `Transfer`                  | lamports                           | source, destination                                          |
+//! | 3   | `CreateAccountWithSeed`     | base, seed, lamports, space, owner | source, new_account, [base_account]                          |
+//! | 4   | `AdvanceNonceAccount`       |                                    | nonce_account, recent_blockhashes_sysvar, [nonce_authority]  |
+//! | 5   | `WithdrawNonceAccount`      | lamports                           | nonce_account, destination, recent_blockhashes_sysvar, rent_sysvar, [nonce_authority] |
+//! | 6   | `InitializeNonceAccount`    | authorized                         | nonce_account, recent_blockhashes_sysvar, rent_sysvar        |
+//! | 7   | `AuthorizeNonceAccount`     | authorized                         | nonce_account, [nonce_authority]                             |
+//! | 8   | `Allocate`                  | space                              | account                                                      |
+//! | 9   | `AllocateWithSeed`          | base, seed, space, owner           | account, [base_account]                                      |
+//! | 10  | `AssignWithSeed`            | base, seed, owner                  | account, [base_account]                                      |
+//! | 11  | `TransferWithSeed`          | lamports, from_seed, from_owner    | source, source_base, destination                             |
+//! | 12  | `UpgradeNonceAccount`       |                                    | nonce_account                                                |
+//! | 13  | `CreateAccountAllowPrefund` | lamports, space, owner             | new_account, [source] (required when lamports > 0)           |
 //!
-//! The decoded data holds the instruction's fields at the top level and its
-//! accounts, by role, under `"accounts"`:
+//! `instruction_type` is the SDK's variant name and the fields carry the
+//! SDK's field names, as [`SplTokenDecoder`](super::SplTokenDecoder) does for
+//! token instructions. The decoded data is one flat object: the fields, then
+//! each account under its role name, the snake_case form of the name an RPC
+//! node gives it in `jsonParsed` output:
 //!
 //! ```json
-//! { "lamports": 5000, "accounts": { "source": "...", "destination": "..." } }
+//! { "lamports": 5000, "source": "...", "destination": "..." }
 //! ```
+//!
+//! A `u64` is a JSON integer, a pubkey its base58 string. No role shares a
+//! name with a field (`base` is the key in the data, `base_account` the
+//! account passed for it).
 //!
 //! Accounts in brackets are optional: the program finds them through the
 //! transaction's signers rather than by position, so they may be absent and
-//! are `null` when they are. Any other missing account is a decode error.
-//! Accounts past the last role are ignored.
+//! are `null` when they are. The required ones are those the System program
+//! itself refuses to run without; a missing one is a decode error. Accounts
+//! past the last role are ignored.
 //!
 //! Native SOL transfers produce no [`DeepAnaTokenTransfer`](crate::types::udm::DeepAnaTokenTransfer)
 //! row: that table is for token accounts and mints. The transfer is visible
@@ -51,8 +60,8 @@ use crate::types::udm::DeepAnaInstruction;
 /// Base58 id of the System program.
 pub const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 
-/// Highest variant tag this decoder knows (`UpgradeNonceAccount`).
-const LAST_TAG: u32 = 12;
+/// Highest variant tag this decoder knows (`CreateAccountAllowPrefund`).
+const LAST_TAG: u32 = 13;
 
 /// Decodes System program instructions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +76,10 @@ impl SystemDecoder {
 impl Decoder for SystemDecoder {
     fn program_id(&self) -> &str {
         SYSTEM_PROGRAM_ID
+    }
+
+    fn name(&self) -> &str {
+        "system"
     }
 
     fn can_decode(&self, program_id: &str, data: &[u8]) -> bool {
@@ -91,7 +104,7 @@ impl Decoder for SystemDecoder {
             .resolve(&instruction.accounts)
             .map_err(|reason| decode_error(instruction, format!("{}: {reason}", described.instruction_type)))?;
         let mut fields = described.fields;
-        fields.insert("accounts".to_owned(), Value::Object(accounts));
+        fields.extend(accounts);
         Ok(DecodeResult {
             instruction_type: described.instruction_type.to_owned(),
             decoded_data: Value::Object(fields),
@@ -150,8 +163,10 @@ struct Described {
 }
 
 fn described(instruction_type: &'static str, fields: Value, roles: Roles) -> Described {
-    let Value::Object(fields) = fields else {
-        unreachable!("fields are always built with json!({{...}})")
+    // Always an object: every caller passes `json!({ ... })`.
+    let fields = match fields {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
     };
     Described {
         instruction_type,
@@ -269,6 +284,19 @@ fn describe(data: &[u8]) -> Result<Described, String> {
             json!({}),
             Roles::new(&["nonce_account"], 1),
         ),
+        13 => {
+            let lamports = r.u64("lamports")?;
+            described(
+                "CreateAccountAllowPrefund",
+                json!({
+                    "lamports": lamports,
+                    "space": r.u64("space")?,
+                    "owner": r.pubkey("owner")?,
+                }),
+                // The funding account may be left out when nothing is funded.
+                Roles::new(&["new_account", "source"], if lamports == 0 { 1 } else { 2 }),
+            )
+        }
         other => return Err(format!("unknown instruction tag {other}")),
     })
 }

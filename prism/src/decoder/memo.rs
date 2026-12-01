@@ -3,8 +3,8 @@
 //! A memo instruction's data is the memo itself, UTF-8, with no tag and no
 //! length prefix; the program rejects anything that is not valid UTF-8.
 //! Memo v2 also requires every account passed to the instruction to sign,
-//! and those accounts are the memo's signers. Memo v1 ignores its accounts;
-//! they are reported the same way.
+//! and those accounts are the memo's signers. Memo v1 does not check its
+//! accounts; they are reported under the same name.
 //!
 //! | Program | Id                                              |
 //! |---------|-------------------------------------------------|
@@ -14,14 +14,17 @@
 //! Every instruction is typed `Memo`, with decoded data:
 //!
 //! ```json
-//! { "memo": "thanks for lunch", "version": "v2", "accounts": { "signers": ["..."] } }
+//! { "memo": "thanks for lunch", "signers": ["..."] }
 //! ```
+//!
+//! The object is flat, as every built-in decoder's is; which memo program
+//! ran is the row's `program_id`.
 //!
 //! Data that is not UTF-8 (possible in a failed transaction) is a decode
 //! error. The decoder is built for one program; register [`MemoDecoder::v2`]
 //! and [`MemoDecoder::v1`] side by side to cover both.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{DecodeResult, Decoder, decode_error, instruction_data};
 use crate::types::error::PrismResult;
@@ -70,13 +73,6 @@ impl MemoDecoder {
             _ => None,
         }
     }
-
-    const fn version(&self) -> &'static str {
-        match self.program {
-            MemoProgram::V1 => "v1",
-            MemoProgram::V2 => "v2",
-        }
-    }
 }
 
 impl Decoder for MemoDecoder {
@@ -84,6 +80,13 @@ impl Decoder for MemoDecoder {
         match self.program {
             MemoProgram::V1 => MEMO_V1_PROGRAM_ID,
             MemoProgram::V2 => MEMO_PROGRAM_ID,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self.program {
+            MemoProgram::V1 => "memo_v1",
+            MemoProgram::V2 => "memo",
         }
     }
 
@@ -110,8 +113,7 @@ impl Decoder for MemoDecoder {
             instruction_type: MEMO_INSTRUCTION_TYPE.to_owned(),
             decoded_data: json!({
                 "memo": memo,
-                "version": self.version(),
-                "accounts": { "signers": Value::from(instruction.accounts.clone()) },
+                "signers": instruction.accounts,
             }),
             token_transfer: None,
         })

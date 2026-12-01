@@ -91,10 +91,14 @@
 //!
 //! | id             | Shape                                                | Spec                                                  |
 //! |----------------|------------------------------------------------------|-------------------------------------------------------|
-//! | `top_n`        | `Top [N] Dimension [By Measure+]`, `Dimension By Measure+` | group by the dimension, order by the first measure descending, limit N or [`DEFAULT_TOP`] |
+//! | `top_n`        | `Top [N] Dimension [By Measure+]`, `Dimension By Measure+` | group by the dimension (and its [companion](templates#companion-dimensions)), order by the first measure descending, limit N or [`DEFAULT_TOP`] |
 //! | `by_dimension` | `Measure+ By Dimension`                              | the same, limit [`DEFAULT_TOP`]                       |
 //! | `over_time`    | `Measure+ Over`                                      | group by `slot_bucket`, ascending, limit = the buckets the window holds |
 //! | `total`        | `Measure+`                                           | no grouping, no order, no limit                       |
+//!
+//! Ties are broken by every group-by dimension ascending (`spec/compile`),
+//! so `top 10 transactions by fee` orders by the fee descending, then the
+//! signature, then the slot: the same data always gives the same rows.
 //!
 //! `Measure+` is one to [`MAX_QUESTION_MEASURES`] measure phrases,
 //! optionally joined by `and`. `top_n` without a measure ranks by the
@@ -348,8 +352,9 @@ impl RejectCode {
             Self::RepeatedMeasure => Some("Name each measure once."),
             Self::NeedsDimension => Some("Group by that dimension (\"by mint\"), or name one entity of it."),
             Self::DimensionWrongTable => Some(
-                "Group by a dimension of the measure's own table: program, level or decoding for instructions; \
-                 mint, token program, sender or recipient for transfers; status for transactions; leader for slots.",
+                "Group by a dimension of the measure's own table: program, level, decoding or transaction for \
+                 instructions; mint, token program, sender, recipient or transaction for transfers; status or \
+                 transaction for transactions; leader for slots.",
             ),
             Self::EntityWrongTable => Some(
                 "A program filters instructions, a mint filters token transfers, and a leader filters slots: \
@@ -1119,8 +1124,12 @@ impl Interpreter {
                         n
                     }
                 };
+                let mut group_by = vec![GroupBy { dimension: dim.to_owned(), bucket_width: None }];
+                if let Some(companion) = self.tables.companion_of(dim) {
+                    group_by.push(GroupBy { dimension: companion.to_owned(), bucket_width: None });
+                }
                 (
-                    vec![GroupBy { dimension: dim.to_owned(), bucket_width: None }],
+                    group_by,
                     vec![Order { target: measures[0].to_owned(), direction: Direction::Desc }],
                     Some(limit),
                 )
@@ -1272,7 +1281,7 @@ impl Interpreter {
         let mut s = match template {
             TemplateId::TopN | TemplateId::ByDimension => format!(
                 "{measures} by {}, top {} by {}",
-                dim_label(&spec.group_by[0].dimension),
+                spec.group_by.iter().map(|g| dim_label(&g.dimension)).collect::<Vec<_>>().join(" and "),
                 spec.limit.unwrap_or(0),
                 label(&spec.measures[0])
             ),

@@ -17,6 +17,9 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 pub const KEY_A: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const KEY_B: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+/// Two valid 64-byte base58 signatures: `[1; 64]` and `[2; 64]`.
+pub const SIG_A: &str = "2AXDGYSE4f2sz7tvMMzyHvUfcoJmxudvdhBcmiUSo6ijwfYmfZYsKRxboQMPh3R4kUhXRVdtSXFXMheka4Rc4P2";
+pub const SIG_B: &str = "3L3RY5sT8K4kyEnqhizwaqxLEbcYvpGrGPNEYRwtbCSUtL6YL86jdrvCbohnP5q8VxQ3qzGmt3W3iQJW97rD7m3";
 /// Bucket width the generator uses.
 pub const WIDTH: u64 = 10;
 /// A `last_slots` that fits a bucket of [`WIDTH`] however it is aligned.
@@ -59,6 +62,7 @@ pub fn order(target: &str, direction: Direction) -> Order {
 pub fn sample_values(d: &Dimension) -> (Vec<&'static str>, Vec<&'static str>) {
     match d.values {
         ValueRule::Base58Key => (vec![KEY_A], vec![KEY_A, KEY_B]),
+        ValueRule::Signature => (vec![SIG_A], vec![SIG_A, SIG_B]),
         ValueRule::Enum(values) => (vec![values[0]], values.to_vec()),
         ValueRule::SlotRange => (vec!["1005"], vec!["1000..=1010", "1300"]),
         ValueRule::Bool => (vec!["true"], vec!["true", "false"]),

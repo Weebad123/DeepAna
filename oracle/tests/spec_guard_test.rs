@@ -340,6 +340,52 @@ fn rule_11_the_window_is_bounded() {
 }
 
 #[test]
+fn rule_11b_a_transaction_grouping_reads_at_most_20000_slots() {
+    use oracle::catalog::MAX_TX_SIGNATURE_WINDOW_SLOTS as MAX_TX;
+    assert_eq!(MAX_TX, 20_000);
+    let by_tx = |measure: &str, window| QuerySpec {
+        group_by: vec![group("tx_signature"), group("slot")],
+        order_by: vec![order(measure, Direction::Desc)],
+        window,
+        ..spec(&[measure])
+    };
+    for m in ["fee_total_lamports", "compute_units_total", "ix_count", "transfer_count"] {
+        accepted(&by_tx(m, Window::LastSlots(MAX_TX)));
+        accepted(&by_tx(m, Window::Range { from_slot: 1_000, to_slot: 1_000 + MAX_TX - 1 }));
+        rejected_with(
+            &by_tx(m, Window::LastSlots(MAX_TX + 1)),
+            "window",
+            "covers 20001 slots, but a query grouped by tx_signature reads at most 20000",
+        );
+        rejected_with(
+            &by_tx(m, Window::Range { from_slot: 1_000, to_slot: 1_000 + MAX_TX }),
+            "window",
+            "at most 20000",
+        );
+    }
+    // Grouped by tx_signature alone, or second: the same bound.
+    let alone = QuerySpec { group_by: vec![group("tx_signature")], window: Window::LastSlots(36_000), ..spec(&["tx_count"]) };
+    rejected_with(&alone, "window", "at most 20000");
+    let second = QuerySpec { group_by: vec![group("tx_status"), group("tx_signature")], ..alone.clone() };
+    rejected_with(&second, "window", "at most 20000");
+    // Only grouping is bounded: a filter on one signature, or grouping by slot alone, is not.
+    let filtered = QuerySpec {
+        filters: vec![filter("tx_signature", FilterOp::Eq, &[spec_support::SIG_A])],
+        window: Window::LastSlots(MAX_SPAN),
+        ..spec(&["tx_count"])
+    };
+    accepted(&filtered);
+    accepted(&QuerySpec { group_by: vec![group("slot")], window: Window::LastSlots(MAX_SPAN), ..spec(&["tx_count"]) });
+    // Rule 11 runs first: a window over the span names the span, not this bound.
+    rejected_with(&by_tx("tx_count", Window::LastSlots(MAX_SPAN + 1)), "window.last_slots", "outside 1..=216000");
+    // And rule 11b runs before rule 13's order check.
+    let bad_order = QuerySpec { order_by: vec![order("nope", Direction::Desc)], ..by_tx("tx_count", Window::LastSlots(MAX_TX + 1)) };
+    rejected_at(&bad_order, "window");
+    // Not on slots: rule 4 refuses it before the window is looked at.
+    rejected_with(&by_tx("slot_count", Window::LastSlots(MAX_TX + 1)), "group_by[0].dimension", "not on slots");
+}
+
+#[test]
 fn rule_12_a_bucketed_window_always_holds_a_whole_bucket() {
     let bucketed = |window, width| QuerySpec {
         group_by: vec![GroupBy { dimension: "slot_bucket".into(), bucket_width: Some(width) }],

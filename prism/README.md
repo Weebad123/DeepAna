@@ -101,24 +101,52 @@ program that already has a decoder, so a caller's decoder always wins.
 |---------|----|---------|--------------------|
 | SPL Token | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | `SplTokenDecoder` | SPL variant name (`TransferChecked`, ...) |
 | Token-2022 | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` | `SplTokenDecoder` | as SPL Token, plus extensions |
-| System | `11111111111111111111111111111111` | `SystemDecoder` | `CreateAccount`, `Transfer`, `TransferWithSeed`, `AdvanceNonceAccount`, ... (tags 0 to 12) |
+| System | `11111111111111111111111111111111` | `SystemDecoder` | the SDK's `SystemInstruction` variant name: `CreateAccount`, `Transfer`, `TransferWithSeed`, `AdvanceNonceAccount`, ... (tags 0 to 13) |
 | Memo v2 / v1 | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` / `Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo` | `MemoDecoder` | `Memo` |
 
-System and memo `decoded_data` carries the instruction's fields at the top
-level and its accounts, by role, under `accounts`:
+System and memo `decoded_data` is one flat object, as the token decoder's
+is: the instruction's fields under the SDK's field names, then each of the
+instruction's accounts under its role. The role names are the snake_case
+form of the ones an RPC node prints in `jsonParsed` output. A `u64` is a
+JSON integer and a pubkey a base58 string:
 
 ```json
-{ "lamports": 5000, "accounts": { "source": "<from>", "destination": "<to>" } }
-{ "memo": "invoice #42", "version": "v2", "accounts": { "signers": ["<signer>"] } }
+{ "lamports": 5000, "source": "<from>", "destination": "<to>" }
+{ "lamports": 2039280, "space": 165, "owner": "<program>", "source": "<funder>", "new_account": "<new>" }
+{ "memo": "invoice #42", "signers": ["<signer>"] }
 ```
 
-Roles the program finds by signature rather than position (the base account
-of `CreateAccountWithSeed`, a nonce authority, ...) are `null` when absent;
-any other missing account, truncated data, a seed or a
-memo that is not UTF-8 is a decode error: logged, counted in
-`decode_errors`, and the row is left undecoded. An unknown System tag counts
+| `instruction_type` | Fields | Account roles, by position |
+|--------------------|--------|----------------------------|
+| `CreateAccount` | `lamports`, `space`, `owner` | `source`, `new_account` |
+| `Assign` | `owner` | `account` |
+| `Transfer` | `lamports` | `source`, `destination` |
+| `CreateAccountWithSeed` | `base`, `seed`, `lamports`, `space`, `owner` | `source`, `new_account`, `base_account`? |
+| `AdvanceNonceAccount` | | `nonce_account`, `recent_blockhashes_sysvar`, `nonce_authority`? |
+| `WithdrawNonceAccount` | `lamports` | `nonce_account`, `destination`, `recent_blockhashes_sysvar`, `rent_sysvar`, `nonce_authority`? |
+| `InitializeNonceAccount` | `authorized` | `nonce_account`, `recent_blockhashes_sysvar`, `rent_sysvar` |
+| `AuthorizeNonceAccount` | `authorized` | `nonce_account`, `nonce_authority`? |
+| `Allocate` | `space` | `account` |
+| `AllocateWithSeed` | `base`, `seed`, `space`, `owner` | `account`, `base_account`? |
+| `AssignWithSeed` | `base`, `seed`, `owner` | `account`, `base_account`? |
+| `TransferWithSeed` | `lamports`, `from_seed`, `from_owner` | `source`, `source_base`, `destination` |
+| `UpgradeNonceAccount` | | `nonce_account` |
+| `CreateAccountAllowPrefund` | `lamports`, `space`, `owner` | `new_account`, `source`? (required when `lamports` > 0) |
+| `Memo` | `memo` | `signers` (every account of the instruction) |
+
+Roles marked `?` are ones the program finds by signature rather than
+position; they are `null` when the instruction does not pass them. Any other
+missing account, truncated data, a seed or a memo that is not UTF-8 is a
+decode error: logged, counted, and the row is left undecoded
+(`instruction_type` and `decoded_data` null). An unknown System tag counts
 as `no_decoder_found`. SOL transfers produce no `token_transfers` row; that
 table is for token accounts.
+
+`DecoderRegistry::metrics()` counts the registry's outcomes and, per
+decoder, what it decoded and what it claimed and failed on:
+`metrics().per_decoder()` is keyed by `Decoder::name` (`system`, `memo`,
+`memo_v1`, `spl_token`, `token_2022`, and the program id for an
+`AnchorDecoder`).
 
 ## On-disk layout
 

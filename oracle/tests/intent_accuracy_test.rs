@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use oracle::catalog::Catalog;
-use oracle::intent::templates::{DIMENSION_PHRASES, MEASURE_PHRASES, TEMPLATES};
+use oracle::intent::templates::{COMPANION_DIMENSIONS, DIMENSION_PHRASES, MEASURE_PHRASES, TEMPLATES};
 use oracle::intent::*;
 use oracle::spec::compile::compile;
 use oracle::spec::guard::{SpecLimits, validate};
@@ -36,6 +36,20 @@ const CAP: u32 = 1_000;
 const SPAN: u64 = 216_000;
 /// One hour at 400 ms.
 const HOUR: u64 = 9_000;
+/// The longest window a transaction grouping may read.
+const TX_WINDOW: u64 = oracle::catalog::MAX_TX_SIGNATURE_WINDOW_SLOTS;
+
+/// What grouping by `dimension` means: it, then its companion, if any.
+fn group_for(dimension: &str) -> Vec<GroupBy> {
+    let mut g = vec![GroupBy { dimension: dimension.to_owned(), bucket_width: None }];
+    g.extend(
+        COMPANION_DIMENSIONS
+            .iter()
+            .filter(|c| c.dimension == dimension)
+            .map(|c| GroupBy { dimension: c.companion.to_owned(), bucket_width: None }),
+    );
+    g
+}
 
 fn catalog() -> Arc<Catalog> {
     Arc::new(Catalog::new(vec![]).unwrap())
@@ -182,7 +196,7 @@ fn every_dimension_phrase_means_exactly_its_dimension() {
     let mut board = Board::new("dimension phrases");
     for p in DIMENSION_PHRASES {
         let default = templates::DEFAULT_MEASURES.iter().find(|d| d.dimension == p.dimension).unwrap().measure;
-        let group = [GroupBy { dimension: p.dimension.to_owned(), bucket_width: None }];
+        let group = group_for(p.dimension);
 
         // No measure: the default one, said so.
         let question = format!("top {}", p.phrase);
@@ -213,41 +227,61 @@ fn every_dimension_phrase_means_exactly_its_dimension() {
 
 /// Every measure phrase by every dimension phrase: exactly that measure by
 /// exactly that dimension, or the guard's refusal for the right reason.
+///
+/// A phrase in both tables (`programs`, `mints`, `transactions`, `txs`) gives
+/// "A by B" a second reading, `top_n`'s "rank the A-dimension by the
+/// B-measure". The expected outcome is worked out here from both readings
+/// and the guard, independently of how the interpreter gets there: every
+/// valid reading is a candidate, in template order, one spec once.
 #[test]
 fn every_measure_by_every_dimension_means_exactly_that_or_is_refused_for_the_right_reason() {
     let i = interpreter();
     let c = catalog();
     let mut board = Board::new("measure by dimension");
+    let reading = |m: &templates::MeasurePhrase, dimension: &str| QuerySpec {
+        measures: strings(&[m.measure]),
+        group_by: group_for(dimension),
+        filters: implied(m),
+        window: Window::LastSlots(HOUR),
+        order_by: vec![Order { target: m.measure.to_owned(), direction: Direction::Desc }],
+        limit: Some(DEFAULT_TOP),
+        as_of_slot: None,
+    };
     for mp in MEASURE_PHRASES {
         let m = c.measure(mp.measure).unwrap();
         for dp in DIMENSION_PHRASES {
             let question = format!("{} by {}", mp.phrase, dp.phrase);
             let got = i.interpret(&question);
+            // top_n's reading, then by_dimension's: the interpreter's template order.
+            let mut readings: Vec<(TemplateId, QuerySpec)> = Vec::new();
+            let as_dimension = DIMENSION_PHRASES.iter().find(|d| d.phrase == mp.phrase);
+            let as_measure = MEASURE_PHRASES.iter().find(|x| x.phrase == dp.phrase);
+            if let (Some(d), Some(x)) = (as_dimension, as_measure) {
+                readings.push((TemplateId::TopN, reading(x, d.dimension)));
+            }
+            readings.push((TemplateId::ByDimension, reading(mp, dp.dimension)));
+            let mut valid: Vec<(TemplateId, QuerySpec)> = Vec::new();
+            for (t, s) in readings {
+                if validate(&s, &c, &limits()).is_ok() && !valid.iter().any(|(_, v)| *v == s) {
+                    valid.push((t, s));
+                }
+            }
             let on_table = c.compatible(mp.measure, dp.dimension);
             let pinned = m.requires_dimension.is_none_or(|r| r == dp.dimension);
-            let want = QuerySpec {
-                measures: strings(&[mp.measure]),
-                group_by: vec![GroupBy { dimension: dp.dimension.to_owned(), bucket_width: None }],
-                filters: implied(mp),
-                window: Window::LastSlots(HOUR),
-                order_by: vec![Order { target: mp.measure.to_owned(), direction: Direction::Desc }],
-                limit: Some(DEFAULT_TOP),
-                as_of_slot: None,
-            };
-            let ok = match &got {
-                // `top_n` only when both words read both ways and give the same spec.
-                Interpretation::Matched(x) => {
-                    on_table
-                        && pinned
-                        && x.spec == want
-                        && (x.template_id == TemplateId::ByDimension || x.template_id == TemplateId::TopN)
+            let ok = match (&got, valid.as_slice()) {
+                (Interpretation::Matched(x), [(t, s)]) => x.template_id == *t && x.spec == *s,
+                (Interpretation::Ambiguous { candidates }, many) if many.len() > 1 => {
+                    candidates.iter().map(|x| (x.template_id, x.spec.clone())).collect::<Vec<_>>() == many
                 }
-                Interpretation::Rejected { code: RejectCode::DimensionWrongTable, .. } => !on_table,
-                Interpretation::Rejected { code: RejectCode::NeedsDimension, .. } => on_table && !pinned,
+                // The first refusal in template order; for by_dimension's own reading, exactly why.
+                (Interpretation::Rejected { code, message }, []) if !message.is_empty() => match code {
+                    RejectCode::DimensionWrongTable => !on_table || as_dimension.is_some(),
+                    RejectCode::NeedsDimension => (on_table && !pinned) || as_dimension.is_some(),
+                    _ => false,
+                },
                 _ => false,
             };
-            board
-                .check(&question, ok, || format!("expected {} by {}, got {}", mp.measure, dp.dimension, outcome(&got)));
+            board.check(&question, ok, || format!("expected one of {valid:?}, got {}", outcome(&got)));
         }
     }
     board.finish();
@@ -267,7 +301,12 @@ fn spec(
 ) -> QuerySpec {
     QuerySpec {
         measures: strings(measures),
-        group_by: group_by.map(|(d, w)| GroupBy { dimension: d.to_owned(), bucket_width: w }).into_iter().collect(),
+        // A dimension brings its companion; a bucket stands alone.
+        group_by: match group_by {
+            None => vec![],
+            Some((d, None)) => group_for(d),
+            Some((d, w)) => vec![GroupBy { dimension: d.to_owned(), bucket_width: w }],
+        },
         filters,
         window,
         order_by: order_by.map(|(t, direction)| Order { target: t.to_owned(), direction }).into_iter().collect(),
@@ -366,6 +405,19 @@ fn the_design_examples_give_exactly_the_specs_in_the_table() {
             TemplateId::Total,
             spec(&["ix_count"], None, vec![filter("program", VOTE)], Window::LastSlots(1000), None, None),
             vec![],
+        ),
+        (
+            "top 10 transactions by fee in the last hour",
+            TemplateId::TopN,
+            spec(
+                &["fee_total_lamports"],
+                Some(("tx_signature", None)),
+                vec![],
+                Window::LastSlots(HOUR),
+                Some(("fee_total_lamports", Desc)),
+                Some(10),
+            ),
+            vec![hours(1)],
         ),
         (
             "transfers per 200 slots",
@@ -670,6 +722,138 @@ fn real_questions() -> Vec<(String, Want)> {
             "what are the busiest programs in the last day",
             Spec(TopN, &["ix_count"], Some(("program", None)), &[], LastSlots(216_000), Some(10)),
         ),
+        // --- top transactions ---
+        (
+            "top 10 transactions by fee",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "top transactions by fee in the last hour",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "top 10 transactions by compute units in the last 1000 slots",
+            Spec(TopN, &["compute_units_total"], Some(("tx_signature", None)), &[], LastSlots(1_000), Some(10)),
+        ),
+        (
+            "top 10 transactions by instructions in the last 5000 slots",
+            Spec(TopN, &["ix_count"], Some(("tx_signature", None)), &[], LastSlots(5_000), Some(10)),
+        ),
+        (
+            "top 10 transactions by volume for wsol in the last hour",
+            Spec(
+                TopN,
+                &["transfer_volume_raw"],
+                Some(("tx_signature", None)),
+                &[("mint", WSOL)],
+                LastSlots(HOUR),
+                Some(10),
+            ),
+        ),
+        ("top 5 txs by fee", Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(5))),
+        (
+            "Top 10 Transactions by Fee?",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "top 3 transaction by fees",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(3)),
+        ),
+        (
+            "top 10 signatures by compute in the last 2 hours",
+            Spec(TopN, &["compute_units_total"], Some(("tx_signature", None)), &[], LastSlots(2 * HOUR), Some(10)),
+        ),
+        (
+            "top transactions",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "busiest transactions in the last 1000 slots",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(1_000), Some(10)),
+        ),
+        (
+            "top 10 transactions by fee and compute units",
+            Spec(
+                TopN,
+                &["fee_total_lamports", "compute_units_total"],
+                Some(("tx_signature", None)),
+                &[],
+                LastSlots(HOUR),
+                Some(10),
+            ),
+        ),
+        (
+            "top 10 transactions by average fee",
+            Spec(TopN, &["fee_avg_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "top 10 transactions by transfers for wsol",
+            Spec(TopN, &["transfer_count"], Some(("tx_signature", None)), &[("mint", WSOL)], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "top 10 transactions by instructions for the vote program in the last 1000 slots",
+            Spec(TopN, &["ix_count"], Some(("tx_signature", None)), &[("program", VOTE)], LastSlots(1_000), Some(10)),
+        ),
+        (
+            "top 10 transactions by fee from slot 100 to 20099",
+            Spec(
+                TopN,
+                &["fee_total_lamports"],
+                Some(("tx_signature", None)),
+                &[],
+                Range { from_slot: 100, to_slot: 20_099 },
+                Some(10),
+            ),
+        ),
+        (
+            "top 10 transactions by fee in the last 20000 slots",
+            Spec(TopN, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(TX_WINDOW), Some(10)),
+        ),
+        (
+            "instructions by transaction in the last 1000 slots",
+            Spec(ByDimension, &["ix_count"], Some(("tx_signature", None)), &[], LastSlots(1_000), Some(10)),
+        ),
+        (
+            "fees by transaction",
+            Spec(ByDimension, &["fee_total_lamports"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        // `transactions` read as a dimension, `mints` as a measure: before it
+        // was a dimension too, this was refused (transactions are not on token_transfers).
+        (
+            "transactions by mints",
+            Spec(TopN, &["mint_count"], Some(("tx_signature", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        // The new measure phrases, on their own and by a dimension.
+        ("total compute units in the last hour", Spec(Total, &["compute_units_total"], None, &[], LastSlots(HOUR), None)),
+        ("compute units", Spec(Total, &["compute_units_total"], None, &[], LastSlots(HOUR), None)),
+        ("fee", Spec(Total, &["fee_total_lamports"], None, &[], LastSlots(HOUR), None)),
+        (
+            "compute units by status",
+            Spec(ByDimension, &["compute_units_total"], Some(("tx_status", None)), &[], LastSlots(HOUR), Some(10)),
+        ),
+        (
+            "fee over time",
+            Spec(OverTime, &["fee_total_lamports"], Some(("slot_bucket", Some(180))), &[], LastSlots(HOUR), Some(50)),
+        ),
+        // Unchanged by the new phrases: the longest phrase still wins.
+        (
+            "average compute units over time",
+            Spec(OverTime, &["compute_units_avg"], Some(("slot_bucket", Some(180))), &[], LastSlots(HOUR), Some(50)),
+        ),
+        ("avg fee", Spec(Total, &["fee_avg_lamports"], None, &[], LastSlots(HOUR), None)),
+        ("transactions", Spec(Total, &["tx_count"], None, &[], LastSlots(HOUR), None)),
+        // --- top transactions, refused ---
+        ("top 10 transactions by fee in the last 3 hours", Rejected(RejectCode::Window)),
+        ("top transactions in the last day", Rejected(RejectCode::Window)),
+        ("top 10 transactions by fee in the last 20001 slots", Rejected(RejectCode::Window)),
+        ("top 10 transactions by fee from slot 0 to 20000", Rejected(RejectCode::Window)),
+        ("instructions by transaction in the last 3 hours", Rejected(RejectCode::Window)),
+        ("instructions by transaction in the last 2 hours", Spec(ByDimension, &["ix_count"], Some(("tx_signature", None)), &[], LastSlots(2 * HOUR), Some(10))),
+        ("top 10 transactions by volume", Rejected(RejectCode::NeedsDimension)),
+        ("top 10 transactions by slots", Rejected(RejectCode::DimensionWrongTable)),
+        ("top 10 transactions by fee for wsol", Rejected(RejectCode::EntityWrongTable)),
+        ("top 10 transactions by fee per 100 slots", NoMatch(NoMatchReason::NoTemplate)),
+        ("top 10 transaction signatures", NoMatch(NoMatchReason::NoTemplate)),
         // --- refused: understood, and the spec is refused ---
         ("transactions for wsol", Rejected(RejectCode::EntityWrongTable)),
         ("successful transactions for wsol", Rejected(RejectCode::EntityWrongTable)),
@@ -798,6 +982,26 @@ fn real_answers_state_their_assumptions_and_entities() {
     assert_eq!(m.entities[0].name, None, "the catalog does not know this address");
     assert_eq!(m.entities[0].text, format!("leader {KEY7}"));
     assert!(m.understood_as.contains(&format!("for leader {KEY7}")), "{}", m.understood_as);
+
+    let m = matched(&i, "top 10 transactions by fee in the last hour");
+    assert_eq!(m.assumptions, [hours(1)]);
+    assert_eq!(
+        m.understood_as,
+        "Total fees by Transaction and Slot, top 10 by Total fees, over the last 9000 slots \
+         (about 1 hour at 400 ms a slot)"
+    );
+    let m = matched(&i, "top transactions");
+    assert_eq!(
+        m.assumptions,
+        [
+            Assumption::DefaultWindow { slots: HOUR },
+            Assumption::DefaultMeasure { measure: "fee_total_lamports" },
+            Assumption::DefaultLimit { n: 10 },
+        ]
+    );
+    let m = matched(&i, "top 10 transactions by volume for wsol in the last hour");
+    assert_eq!(m.entities[0].dimension, "mint");
+    assert!(m.understood_as.contains("for Wrapped SOL"), "{}", m.understood_as);
 
     let m = matched(&i, "top-level instructions by program from slot 5 to 9");
     assert_eq!(m.assumptions, [Assumption::DefaultLimit { n: 10 }], "a slot range needs no conversion");

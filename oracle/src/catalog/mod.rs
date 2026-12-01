@@ -16,8 +16,8 @@
 //!   rendered from them ([`Measure::select_expr`], [`Dimension::select_expr`],
 //!   [`Pred::sql`]) and only from names and literals validated at startup.
 //! * **Single-table queries only.** A measure reads one [`Table`]; a dimension
-//!   is defined on one table or on all of them ([`DimTable::Any`]). There
-//!   are no joins.
+//!   is defined on one table, on a fixed set of them ([`DimTable::Tables`]),
+//!   or on all of them ([`DimTable::Any`]). There are no joins.
 //! * **The four schemas are constants here**, and must match what PRISM's
 //!   writer puts on disk column for column (name, order, type, nullability).
 //!   The `catalog_prism_test` integration test reads PRISM's real Parquet
@@ -54,7 +54,8 @@ pub mod entities;
 pub mod measures;
 
 pub use dimensions::{
-    DIMENSIONS, DimExpr, DimTable, Dimension, EntityHint, MAX_BUCKET_WIDTH_SLOTS, ValueError, ValueRule,
+    DIMENSIONS, DimExpr, DimTable, Dimension, EntityHint, MAX_BUCKET_WIDTH_SLOTS, MAX_TX_SIGNATURE_WINDOW_SLOTS,
+    ValueError, ValueRule,
 };
 pub use entities::{BUILTIN_ENTITIES, BuiltinEntity, Entity, EntityDef, EntityKind, EntityLookup, normalize};
 pub use measures::{MEASURES, Measure, MeasureKind, Pred, Unit};
@@ -250,6 +251,8 @@ pub const MAX_SLOT: u64 = i64::MAX as u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Limits {
     pub max_bucket_width_slots: u64,
+    /// Longest window a query grouped by `tx_signature` may read.
+    pub max_tx_signature_window_slots: u64,
     pub max_slot: u64,
     pub max_entity_name_len: usize,
     pub max_entity_aliases: usize,
@@ -258,6 +261,7 @@ pub struct Limits {
 
 pub const LIMITS: Limits = Limits {
     max_bucket_width_slots: MAX_BUCKET_WIDTH_SLOTS,
+    max_tx_signature_window_slots: MAX_TX_SIGNATURE_WINDOW_SLOTS,
     max_slot: MAX_SLOT,
     max_entity_name_len: MAX_ENTITY_NAME_LEN,
     max_entity_aliases: MAX_ENTITY_ALIASES,
@@ -312,6 +316,18 @@ pub fn is_safe_literal(s: &str) -> bool {
 /// Base58's alphabet is alphanumeric, so a key is safe to quote in SQL.
 pub fn is_base58_key(s: &str) -> bool {
     (32..=44).contains(&s.len()) && bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
+}
+
+/// Shortest base58 text of a 64-byte signature (all zero bytes).
+pub const MIN_SIGNATURE_CHARS: usize = 64;
+/// Longest base58 text of a 64-byte signature.
+pub const MAX_SIGNATURE_CHARS: usize = 88;
+
+/// A base58 string that decodes to exactly 64 bytes: a transaction
+/// signature. Alphanumeric, like a key, so it is safe to quote in SQL.
+pub fn is_base58_signature(s: &str) -> bool {
+    (MIN_SIGNATURE_CHARS..=MAX_SIGNATURE_CHARS).contains(&s.len())
+        && bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 64)
 }
 
 /// `name` in `table`, or [`CatalogError::UnknownColumn`].
@@ -526,6 +542,20 @@ mod tests {
         assert!(!is_base58_key("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5D0")); // '0'
         assert!(!is_base58_key("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'"));
         assert!(!is_base58_key(""));
+    }
+
+    #[test]
+    fn base58_signatures() {
+        let sig = bs58::encode([7u8; 64]).into_string();
+        assert!(is_base58_signature(&sig));
+        assert!(is_base58_signature(&"1".repeat(64)), "64 zero bytes");
+        assert!(!is_base58_signature(&"1".repeat(63)));
+        assert!(!is_base58_signature(&bs58::encode([7u8; 63]).into_string()), "63 bytes");
+        assert!(!is_base58_signature(&bs58::encode([7u8; 65]).into_string()), "65 bytes");
+        assert!(!is_base58_signature("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), "a key is not a signature");
+        assert!(!is_base58_signature(&format!("{sig}'")));
+        assert!(!is_base58_signature(&sig.replacen(&sig[..1], "0", 1)), "'0' is not base58");
+        assert!(!is_base58_signature(""));
     }
 
     #[test]

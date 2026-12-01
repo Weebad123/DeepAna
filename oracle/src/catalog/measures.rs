@@ -9,6 +9,7 @@
 //! | `fee_total_lamports`          | transactions    | `SumDecimal(fee)`                      | lamports         |
 //! | `fee_avg_lamports`            | transactions    | `Avg(fee)`                             | lamports         |
 //! | `compute_units_avg`           | transactions    | `Avg(compute_units_consumed)`          | compute units    |
+//! | `compute_units_total`         | transactions    | `SumDecimal(compute_units_consumed)`   | compute units    |
 //! | `ix_count`                    | instructions    | `Count`                                | count            |
 //! | `ix_cpi_count`                | instructions    | `Count(inner_instruction_index set)`   | count            |
 //! | `ix_undecoded_count`          | instructions    | `Count(instruction_type IS NULL)`      | count            |
@@ -373,6 +374,19 @@ pub const MEASURES: &[Measure] = &[
         warnings: &["Transactions the RPC reported no compute units for are left out of the average."],
     },
     Measure {
+        id: "compute_units_total",
+        label: "Total compute units",
+        description: "The sum of compute units transactions consumed, as an exact decimal string.",
+        table: Transactions,
+        kind: SumDecimal { column: "compute_units_consumed", filter: None },
+        unit: Unit::ComputeUnits,
+        requires_dimension: None,
+        warnings: &[
+            "Returned as a decimal string: the total can exceed what a JSON number holds exactly.",
+            "Transactions the RPC reported no compute units for are not counted; a group of only those is null.",
+        ],
+    },
+    Measure {
         id: "ix_count",
         label: "Instructions",
         description: "Instructions, top-level and inner.",
@@ -487,6 +501,11 @@ mod tests {
         assert_eq!(m("fee_total_lamports").select_expr(), "CAST(SUM(CAST(fee AS DECIMAL(38, 0))) AS VARCHAR)");
         assert_eq!(m("fee_avg_lamports").select_expr(), "AVG(fee)");
         assert_eq!(
+            m("compute_units_total").select_expr(),
+            "CAST(SUM(CAST(compute_units_consumed AS DECIMAL(38, 0))) AS VARCHAR)"
+        );
+        assert_eq!(m("compute_units_total").filter(), None);
+        assert_eq!(
             m("tx_failure_ratio").select_expr(),
             "CAST(COUNT(CASE WHEN status = 'failed' THEN 1 END) AS DOUBLE) / NULLIF(COUNT(*), 0)"
         );
@@ -522,6 +541,7 @@ mod tests {
     #[test]
     fn decimal_sums_sort_as_numbers() {
         assert_eq!(m("fee_total_lamports").sort_sql(&[]), "SUM(CAST(fee AS DECIMAL(38, 0)))");
+        assert_eq!(m("compute_units_total").sort_sql(&[]), "SUM(CAST(compute_units_consumed AS DECIMAL(38, 0)))");
         assert_eq!(
             m("transfer_volume_raw").sort_sql(&[Pred::IsNotNull("mint_token_address")]),
             "SUM(CASE WHEN mint_token_address IS NOT NULL THEN CAST(amount_raw AS DECIMAL(38, 0)) END)"

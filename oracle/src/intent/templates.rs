@@ -31,6 +31,21 @@
 //! (`programs`, `mints`); the template decides by position. Within a table a
 //! phrase has one target.
 //!
+//! `transactions` and `txs` are in both tables: a measure (`tx_count`) and
+//! a dimension (`tx_signature`). As with `programs`, the template decides by
+//! position: `top 10 transactions by fee` ranks transactions, `transactions
+//! by status` counts them.
+//!
+//! # Companion dimensions
+//!
+//! A dimension may bring a [companion](CompanionDimension) that is grouped
+//! by right after it whenever a phrase names it. `tx_signature` brings
+//! `slot`: a transaction's detail report opens at `?slot={the row's slot}`,
+//! so the answer must carry the slot next to each signature. The companion
+//! sorts after the measure and the dimension, ascending, so it never changes
+//! which rows are the top ones; and a signature lives in one slot, so it
+//! never splits a transaction's group either.
+//!
 //! `slot` and `slots` are window words only after a number (`last 1000
 //! slots`, `per 200 slots`), so `slots` may also be a measure phrase. The
 //! kind words (`mint`, `program`, …) act only directly before an address,
@@ -165,6 +180,14 @@ pub struct DimensionPhrase {
     pub dimension: &'static str,
 }
 
+/// A dimension grouped by right after `dimension` whenever a phrase names
+/// it. See the [module docs](self#companion-dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompanionDimension {
+    pub dimension: &'static str,
+    pub companion: &'static str,
+}
+
 /// What `top <dimension>` ranks by when no measure is named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultMeasure {
@@ -208,6 +231,7 @@ pub const MEASURE_PHRASES: &[MeasurePhrase] = &[
     m("transaction failure rate", "tx_failure_ratio"),
     m("error rate", "tx_failure_ratio"),
     m("total fees", "fee_total_lamports"),
+    m("fee", "fee_total_lamports"),
     // Not "total" + "fees paid": the longest phrase wins, so this needs its own entry.
     m("total fees paid", "fee_total_lamports"),
     m("fees paid", "fee_total_lamports"),
@@ -217,6 +241,10 @@ pub const MEASURE_PHRASES: &[MeasurePhrase] = &[
     m("mean fee", "fee_avg_lamports"),
     m("average compute units", "compute_units_avg"),
     m("avg compute units", "compute_units_avg"),
+    m("compute units", "compute_units_total"),
+    m("compute", "compute_units_total"),
+    // Not "total" + "compute units": `total` is a lead word only at the start.
+    m("total compute units", "compute_units_total"),
     m("instructions", "ix_count"),
     m("ixs", "ix_count"),
     m("instruction count", "ix_count"),
@@ -271,7 +299,15 @@ pub const DIMENSION_PHRASES: &[DimensionPhrase] = &[
     d("destinations", "destination_owner"),
     d("destination owners", "destination_owner"),
     d("destination owner", "destination_owner"),
+    d("transaction", "tx_signature"),
+    d("transactions", "tx_signature"),
+    d("txs", "tx_signature"),
+    d("signatures", "tx_signature"),
 ];
+
+/// The built-in companions.
+pub const COMPANION_DIMENSIONS: &[CompanionDimension] =
+    &[CompanionDimension { dimension: "tx_signature", companion: "slot" }];
 
 /// One entry per rankable dimension.
 pub const DEFAULT_MEASURES: &[DefaultMeasure] = &[
@@ -284,6 +320,8 @@ pub const DEFAULT_MEASURES: &[DefaultMeasure] = &[
     DefaultMeasure { dimension: "token_program", measure: "transfer_count" },
     DefaultMeasure { dimension: "tx_status", measure: "tx_count" },
     DefaultMeasure { dimension: "leader", measure: "slot_count" },
+    // `tx_count` would be 1 for every transaction: no ranking at all.
+    DefaultMeasure { dimension: "tx_signature", measure: "fee_total_lamports" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -532,6 +570,8 @@ pub enum IntentError {
     BadImpliedFilter { phrase: String, reason: String },
     #[error("default measure for dimension {dimension:?}: {reason}")]
     BadDefaultMeasure { dimension: String, reason: String },
+    #[error("companion of dimension {dimension:?}: {reason}")]
+    BadCompanion { dimension: String, reason: String },
     #[error("slot_millis {value} is outside 100..=2000")]
     BadSlotMillis { value: u32 },
     #[error("template {id} is listed twice")]
@@ -551,6 +591,7 @@ pub struct PhraseTables {
     pub measures: Vec<MeasurePhrase>,
     pub dimensions: Vec<DimensionPhrase>,
     pub default_measures: Vec<DefaultMeasure>,
+    pub companions: Vec<CompanionDimension>,
     pub templates: Vec<TemplateDef>,
 }
 
@@ -610,6 +651,7 @@ impl PhraseTables {
             measures: MEASURE_PHRASES.to_vec(),
             dimensions: DIMENSION_PHRASES.to_vec(),
             default_measures: DEFAULT_MEASURES.to_vec(),
+            companions: COMPANION_DIMENSIONS.to_vec(),
             templates: TEMPLATES.to_vec(),
         }
     }
@@ -663,6 +705,11 @@ impl PhraseTables {
         }
         seen.insert(norm.to_owned(), target.to_owned());
         Ok(())
+    }
+
+    /// The companion `dimension` brings, if any.
+    pub fn companion_of(&self, dimension: &str) -> Option<&'static str> {
+        self.companions.iter().find(|c| c.dimension == dimension).map(|c| c.companion)
     }
 
     /// Every check in the order [`Interpreter::new`](super::Interpreter::new)
@@ -768,6 +815,37 @@ impl PhraseTables {
                     reason: format!("phrase {:?} names it, but it has no default measure", p.phrase),
                 });
             }
+        }
+
+        // Companions: real, unparameterised, distinct, on every table the
+        // dimension is on, at most one per dimension, and not chained.
+        let mut with_companion = BTreeSet::new();
+        for c in &self.companions {
+            let bad = |reason: String| IntentError::BadCompanion { dimension: c.dimension.to_owned(), reason };
+            let Some(dim) = catalog.dimension(c.dimension) else {
+                return Err(bad("unknown dimension".to_owned()));
+            };
+            let Some(comp) = catalog.dimension(c.companion) else {
+                return Err(bad(format!("unknown companion {:?}", c.companion)));
+            };
+            if dim.id == comp.id {
+                return Err(bad("a dimension cannot be its own companion".to_owned()));
+            }
+            if dim.parameterised || comp.parameterised {
+                return Err(bad("neither may take a parameter".to_owned()));
+            }
+            if let Some(t) = dim.table.tables().into_iter().find(|t| !comp.table.includes(*t)) {
+                return Err(bad(format!("companion {} is not on {t}, which {} is on", comp.id, dim.id)));
+            }
+            if !with_companion.insert(dim.id) {
+                return Err(bad("listed twice".to_owned()));
+            }
+        }
+        if let Some(c) = self.companions.iter().find(|c| with_companion.contains(c.companion)) {
+            return Err(IntentError::BadCompanion {
+                dimension: c.dimension.to_owned(),
+                reason: format!("companion {} has a companion of its own", c.companion),
+            });
         }
         Ok(())
     }

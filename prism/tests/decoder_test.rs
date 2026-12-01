@@ -45,8 +45,8 @@ use prism::decoder::memo::{MEMO_PROGRAM_ID, MEMO_V1_PROGRAM_ID};
 use prism::decoder::spl_token::{SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
 use prism::decoder::system::SYSTEM_PROGRAM_ID;
 use prism::decoder::{
-    AnchorDecoder, DecodeResult, Decoder, DecoderRegistry, Discriminant, MemoDecoder,
-    RegistryMetricsSnapshot, SplTokenDecoder, SystemDecoder,
+    AnchorDecoder, DecodeResult, Decoder, DecoderMetricsSnapshot, DecoderRegistry, Discriminant,
+    MemoDecoder, RegistryMetricsSnapshot, SplTokenDecoder, SystemDecoder,
 };
 use prism::ingestor::{HELIUS_API_KEY_ENV, helius_api_key_from_env, helius_solana_adapter};
 use prism::normalizer::{InstructionNormalizer, NormalizedBlock, Normalizer};
@@ -1658,9 +1658,11 @@ async fn live_anchor_decoding_rate() {
 // ---------------------------------------------------------------------------
 //
 // System instructions are encoded here by a minimal bincode writer of the
-// test's own (the SDK in use exposes no System instruction builders): a
-// little-endian u32 variant tag, u64 integers, raw 32-byte pubkeys and
-// u64-length-prefixed strings. It shares no code with the decoder.
+// test's own: a little-endian u32 variant tag, u64 integers, raw 32-byte
+// pubkeys and u64-length-prefixed strings. It shares no code with the
+// decoder, and can write the truncated and malformed data no builder would.
+// `decoder_onchain_test.rs` checks the decoder against the SDK's own
+// `SystemInstruction` and against real devnet instructions.
 
 /// Bincode encoder for System instruction data.
 struct Bin(Vec<u8>);
@@ -1713,7 +1715,8 @@ fn system_transfer_names_source_destination_and_lamports() {
         result.decoded_data,
         json!({
             "lamports": 1_500_000_000u64,
-            "accounts": { "source": key(1).to_string(), "destination": key(2).to_string() },
+            "source": key(1).to_string(),
+            "destination": key(2).to_string(),
         })
     );
     assert_eq!(result.token_transfer, None, "SOL transfers are not token transfer rows");
@@ -1725,35 +1728,37 @@ fn every_system_instruction_decodes_to_its_type_fields_and_roles() {
     let cases: Vec<(Bin, Vec<String>, &str, Value)> = vec![
         (Bin::tag(0).u64(2_039_280).u64(165).key(key(9)), keys(&[1, 2]), "CreateAccount",
             json!({ "lamports": 2_039_280, "space": 165, "owner": k(9),
-                    "accounts": { "source": k(1), "new_account": k(2) } })),
+                    "source": k(1), "new_account": k(2) })),
         (Bin::tag(1).key(key(9)), keys(&[1]), "Assign",
-            json!({ "owner": k(9), "accounts": { "account": k(1) } })),
+            json!({ "owner": k(9), "account": k(1) })),
         (Bin::tag(3).key(key(3)).str("vault").u64(10).u64(0).key(key(9)), keys(&[1, 2, 3]), "CreateAccountWithSeed",
             json!({ "base": k(3), "seed": "vault", "lamports": 10, "space": 0, "owner": k(9),
-                    "accounts": { "source": k(1), "new_account": k(2), "base_account": k(3) } })),
+                    "source": k(1), "new_account": k(2), "base_account": k(3) })),
         (Bin::tag(4), keys(&[1, 2, 3]), "AdvanceNonceAccount",
-            json!({ "accounts": { "nonce_account": k(1), "recent_blockhashes_sysvar": k(2), "nonce_authority": k(3) } })),
+            json!({ "nonce_account": k(1), "recent_blockhashes_sysvar": k(2), "nonce_authority": k(3) })),
         (Bin::tag(5).u64(42), keys(&[1, 2, 3, 4, 5]), "WithdrawNonceAccount",
-            json!({ "lamports": 42, "accounts": { "nonce_account": k(1), "destination": k(2),
-                    "recent_blockhashes_sysvar": k(3), "rent_sysvar": k(4), "nonce_authority": k(5) } })),
+            json!({ "lamports": 42, "nonce_account": k(1), "destination": k(2),
+                    "recent_blockhashes_sysvar": k(3), "rent_sysvar": k(4), "nonce_authority": k(5) })),
         (Bin::tag(6).key(key(7)), keys(&[1, 2, 3]), "InitializeNonceAccount",
-            json!({ "authorized": k(7), "accounts": { "nonce_account": k(1),
-                    "recent_blockhashes_sysvar": k(2), "rent_sysvar": k(3) } })),
+            json!({ "authorized": k(7), "nonce_account": k(1),
+                    "recent_blockhashes_sysvar": k(2), "rent_sysvar": k(3) })),
         (Bin::tag(7).key(key(7)), keys(&[1, 2]), "AuthorizeNonceAccount",
-            json!({ "authorized": k(7), "accounts": { "nonce_account": k(1), "nonce_authority": k(2) } })),
+            json!({ "authorized": k(7), "nonce_account": k(1), "nonce_authority": k(2) })),
         (Bin::tag(8).u64(1024), keys(&[1]), "Allocate",
-            json!({ "space": 1024, "accounts": { "account": k(1) } })),
+            json!({ "space": 1024, "account": k(1) })),
         (Bin::tag(9).key(key(3)).str("s").u64(8).key(key(9)), keys(&[1, 3]), "AllocateWithSeed",
             json!({ "base": k(3), "seed": "s", "space": 8, "owner": k(9),
-                    "accounts": { "account": k(1), "base_account": k(3) } })),
+                    "account": k(1), "base_account": k(3) })),
         (Bin::tag(10).key(key(3)).str("").key(key(9)), keys(&[1, 3]), "AssignWithSeed",
             json!({ "base": k(3), "seed": "", "owner": k(9),
-                    "accounts": { "account": k(1), "base_account": k(3) } })),
+                    "account": k(1), "base_account": k(3) })),
         (Bin::tag(11).u64(5).str("seed-é").key(key(9)), keys(&[1, 2, 3]), "TransferWithSeed",
             json!({ "lamports": 5, "from_seed": "seed-é", "from_owner": k(9),
-                    "accounts": { "source": k(1), "source_base": k(2), "destination": k(3) } })),
+                    "source": k(1), "source_base": k(2), "destination": k(3) })),
         (Bin::tag(12), keys(&[1]), "UpgradeNonceAccount",
-            json!({ "accounts": { "nonce_account": k(1) } })),
+            json!({ "nonce_account": k(1) })),
+        (Bin::tag(13).u64(890_880).u64(0).key(key(9)), keys(&[2, 1]), "CreateAccountAllowPrefund",
+            json!({ "lamports": 890_880, "space": 0, "owner": k(9), "new_account": k(2), "source": k(1) })),
     ];
     for (data, accounts, ty, fields) in cases {
         let result = system_decode(accounts, &data).unwrap_or_else(|e| panic!("{ty}: {e}"));
@@ -1768,10 +1773,50 @@ fn optional_system_accounts_are_null_and_extra_accounts_ignored() {
     // CreateAccountWithSeed with base == funder: the base account is not passed.
     let data = Bin::tag(3).key(key(1)).str("x").u64(1).u64(0).key(key(9));
     let result = system_decode(keys(&[1, 2]), &data).unwrap();
-    assert_eq!(result.decoded_data["accounts"]["base_account"], Value::Null);
+    assert_eq!(result.decoded_data["base_account"], Value::Null);
+    assert_eq!(result.decoded_data["base"], key(1).to_string());
+
+    // The nonce authority and the unfunded prefund source may be left out.
+    let result = system_decode(keys(&[1, 2]), &Bin::tag(4)).unwrap();
+    assert_eq!(result.decoded_data, json!({
+        "nonce_account": key(1).to_string(), "recent_blockhashes_sysvar": key(2).to_string(), "nonce_authority": null,
+    }));
+    let result = system_decode(keys(&[2]), &Bin::tag(13).u64(0).u64(8).key(key(9))).unwrap();
+    assert_eq!(result.decoded_data["source"], Value::Null);
+    assert_eq!(result.decoded_data["new_account"], key(2).to_string());
 
     let result = system_decode(keys(&[1, 2, 3, 4]), &Bin::tag(2).u64(1)).unwrap();
-    assert_eq!(result.decoded_data["accounts"].as_object().unwrap().len(), 2);
+    assert_eq!(result.decoded_data, json!({ "lamports": 1, "source": key(1).to_string(), "destination": key(2).to_string() }));
+}
+
+/// The decoded object is flat, so a role must never take a field's name.
+#[test]
+fn system_roles_never_shadow_fields() {
+    let filler = [7u8; 120];
+    for tag in 0..=13u32 {
+        let mut data = Bin::tag(tag).0;
+        // A zero seed length keeps the seeded variants within the filler.
+        data.extend(match tag {
+            3 | 9 | 10 => [&filler[..32], &[0; 8], &filler[..80]].concat(),
+            11 => [&filler[..8], &[0; 8], &filler[..40]].concat(),
+            _ => filler.to_vec(),
+        });
+        let accounts = ["A", "B", "C", "D", "E", "F"].map(str::to_owned);
+        let ix = row(&system_id(), accounts.to_vec(), &data);
+        let decoded = SystemDecoder::new().decode(&ix, &[]).unwrap_or_else(|e| panic!("tag {tag}: {e}"));
+        let object = decoded.decoded_data.as_object().unwrap();
+        let roles = object.values().filter(|v| v.as_str().is_some_and(|s| s.len() == 1)).count();
+        let fields = object.len() - roles;
+        let expected_fields = match tag {
+            4 | 12 => 0,
+            1 | 2 | 5 | 6 | 7 | 8 => 1,
+            0 | 10 | 11 | 13 => 3,
+            9 => 4,
+            _ => 5,
+        };
+        assert_eq!(fields, expected_fields, "tag {tag}: a role replaced a field in {object:?}");
+        assert!(roles >= 1, "tag {tag}: {object:?}");
+    }
 }
 
 #[test]
@@ -1780,6 +1825,8 @@ fn system_instruction_with_too_few_accounts_fails() {
     let reason = decode_reason(&err);
     assert!(reason.contains("Transfer") && reason.contains("source, destination"), "{reason}");
     assert!(system_decode(keys(&[1, 2, 3]), &Bin::tag(5).u64(1)).is_err());
+    // A funded prefund create needs its funding account.
+    assert!(system_decode(keys(&[2]), &Bin::tag(13).u64(1).u64(8).key(key(9))).is_err());
 }
 
 #[test]
@@ -1804,10 +1851,10 @@ fn system_decoder_declines_unknown_tags_and_short_data() {
     let d = SystemDecoder::new();
     assert!(!d.can_decode(SYSTEM_PROGRAM_ID, &[]));
     assert!(!d.can_decode(SYSTEM_PROGRAM_ID, &[2, 0, 0]));
-    assert!(!d.can_decode(SYSTEM_PROGRAM_ID, &Bin::tag(13).0));
+    assert!(!d.can_decode(SYSTEM_PROGRAM_ID, &Bin::tag(14).0));
     assert!(!d.can_decode(SYSTEM_PROGRAM_ID, &Bin::tag(u32::MAX).0));
     assert!(!d.can_decode(SPL_TOKEN_PROGRAM_ID, &Bin::tag(2).u64(1).0));
-    assert!(d.can_decode(SYSTEM_PROGRAM_ID, &Bin::tag(12).0));
+    assert!(d.can_decode(SYSTEM_PROGRAM_ID, &Bin::tag(13).0));
 }
 
 #[test]
@@ -1815,7 +1862,7 @@ fn system_decoder_never_panics_on_arbitrary_data() {
     let mut rng = XorShift(0xD1B5_4A32_D192_ED03);
     let accounts: Vec<String> = keys(&[1, 2, 3, 4, 5, 6]);
     let decoder = SystemDecoder::new();
-    for tag in 0..=14u32 {
+    for tag in 0..=15u32 {
         for len in [0, 1, 7, 8, 16, 31, 32, 39, 40, 48, 60, 80, 120] {
             let mut data = Bin::tag(tag).0;
             data.extend(rng.bytes(len));
@@ -1850,7 +1897,7 @@ fn memo_program_ids_and_for_program() {
 
 #[test]
 fn memo_decodes_to_its_text_and_signers() {
-    for (decoder, version) in [(MemoDecoder::v2(), "v2"), (MemoDecoder::v1(), "v1")] {
+    for decoder in [MemoDecoder::v2(), MemoDecoder::v1()] {
         let program = Pubkey::from_str(decoder.program_id()).unwrap();
         let text = "gm ☀️ invoice #42";
         let ix = row(&program, keys(&[1, 2]), text.as_bytes());
@@ -1859,7 +1906,7 @@ fn memo_decodes_to_its_text_and_signers() {
         assert_eq!(result.instruction_type, "Memo");
         assert_eq!(
             result.decoded_data,
-            json!({ "memo": text, "version": version, "accounts": { "signers": keys(&[1, 2]) } })
+            json!({ "memo": text, "signers": keys(&[1, 2]) })
         );
         assert_eq!(result.token_transfer, None);
     }
@@ -1869,7 +1916,7 @@ fn memo_decodes_to_its_text_and_signers() {
 fn empty_memo_without_signers_decodes() {
     let ix = row(&Pubkey::from_str(MEMO_PROGRAM_ID).unwrap(), vec![], &[]);
     let result = MemoDecoder::v2().decode(&ix, &[]).unwrap();
-    assert_eq!(result.decoded_data, json!({ "memo": "", "version": "v2", "accounts": { "signers": [] } }));
+    assert_eq!(result.decoded_data, json!({ "memo": "", "signers": [] }));
 }
 
 #[test]
@@ -1917,6 +1964,96 @@ fn default_registry_has_every_built_in_decoder() {
     assert_eq!(types, [Some("Transfer".into()), Some("Memo".into()), None]);
     let m = registry.metrics().snapshot();
     assert_eq!((m.successful_decodes, m.no_decoder_found, m.token_transfers_produced), (2, 1, 0));
+}
+
+fn counts(decoded: u64, errors: u64) -> DecoderMetricsSnapshot {
+    DecoderMetricsSnapshot { decoded, errors }
+}
+
+#[test]
+fn every_decoder_counts_what_it_decoded_and_what_it_failed_on() {
+    let mut registry = DecoderRegistry::with_defaults();
+    registry.register(Box::new(vault()));
+    let names: Vec<String> = registry.metrics().per_decoder().into_keys().collect();
+    assert_eq!(names, [VAULT_PROGRAM_ID, "memo", "memo_v1", "spl_token", "system", "token_2022"]);
+    assert!(registry.metrics().per_decoder().values().all(|c| *c == counts(0, 0)), "zero before any decode");
+    assert_eq!(registry.metrics().decoder("system").unwrap().decode_success_rate(), None);
+
+    let memo_v2 = Pubkey::from_str(MEMO_PROGRAM_ID).unwrap();
+    let memo_v1 = Pubkey::from_str(MEMO_V1_PROGRAM_ID).unwrap();
+    let rows = [
+        row(&system_id(), keys(&[1, 2]), &Bin::tag(2).u64(7).0),          // system: decoded
+        row(&system_id(), keys(&[1]), &Bin::tag(8).u64(64).0),            // system: decoded
+        row(&system_id(), keys(&[1]), &Bin::tag(2).u64(7).0),             // system: error, no destination
+        row(&system_id(), keys(&[1, 2]), &Bin::tag(2).0),                 // system: error, no lamports
+        row(&system_id(), keys(&[1]), &Bin::tag(99).0),                   // nobody claims it
+        row(&memo_v2, keys(&[1]), b"gm"),                                 // memo: decoded
+        row(&memo_v2, vec![], &[0xFF]),                                   // memo: error
+        row(&memo_v1, vec![], b"gm"),                                     // memo_v1: decoded
+        row_of!(token::transfer(&spl_id(), &source(), &destination(), &owner(), &[], 1)), // spl_token: decoded
+        row(&key(77), vec![], b"?"),                                      // no decoder for the program
+    ];
+    for ix in &rows {
+        let _ = registry.decode(ix, &ix.accounts);
+    }
+
+    let metrics = registry.metrics();
+    assert_eq!(metrics.decoder("system"), Some(counts(2, 2)));
+    assert_eq!(metrics.decoder("memo"), Some(counts(1, 1)));
+    assert_eq!(metrics.decoder("memo_v1"), Some(counts(1, 0)));
+    assert_eq!(metrics.decoder("spl_token"), Some(counts(1, 0)));
+    assert_eq!(metrics.decoder("token_2022"), Some(counts(0, 0)));
+    assert_eq!(metrics.decoder(VAULT_PROGRAM_ID), Some(counts(0, 0)));
+    assert_eq!(metrics.decoder("nope"), None);
+    assert_eq!(metrics.decoder("system").unwrap().decode_success_rate(), Some(0.5));
+
+    // The per-decoder counters add up to the registry's.
+    let m = metrics.snapshot();
+    let per_decoder = metrics.per_decoder();
+    assert_eq!(per_decoder.values().map(|c| c.decoded).sum::<u64>(), m.successful_decodes);
+    assert_eq!(per_decoder.values().map(|c| c.errors).sum::<u64>(), m.decode_errors);
+    assert_eq!((m.successful_decodes, m.decode_errors, m.no_decoder_found), (5, 3, 2));
+    assert_metrics_add_up(&m);
+}
+
+#[test]
+fn decode_block_counts_per_decoder_and_makes_no_token_transfer_for_sol() {
+    let mut block = normalized_block();
+    let sig = block.instructions[0].tx_signature.clone();
+    let slot = block.instructions[0].slot;
+    let mut push = |program: &Pubkey, accounts: Vec<String>, data: &[u8]| {
+        let mut ix = row(program, accounts, data);
+        ix.slot = slot;
+        ix.tx_signature = sig.clone();
+        ix.instruction_index = 40 + block.instructions.len() as u32;
+        block.instructions.push(ix);
+    };
+    push(&system_id(), keys(&[1, 2]), &Bin::tag(2).u64(u64::MAX).0);
+    push(&Pubkey::from_str(MEMO_PROGRAM_ID).unwrap(), keys(&[1]), "paid ✔".as_bytes());
+    push(&system_id(), keys(&[1, 2]), &Bin::tag(2).0);
+
+    let before = DecoderRegistry::with_defaults().decode_block(&mut normalized_block()).len();
+    let registry = DecoderRegistry::with_defaults();
+    let transfers = registry.decode_block(&mut block);
+    assert_eq!(transfers.len(), before, "SOL transfers and memos add no token transfer row");
+    assert!(transfers.iter().all(|t| t.spl_token_program_id != SYSTEM_PROGRAM_ID));
+
+    let [transfer, memo, broken] = &block.instructions[block.instructions.len() - 3..] else {
+        panic!("three rows were pushed")
+    };
+    assert_eq!(transfer.instruction_type.as_deref(), Some("Transfer"));
+    let stored = transfer.decoded_data_json().unwrap();
+    assert!(stored.contains(r#""lamports":18446744073709551615"#), "u64::MAX is stored as an exact JSON integer: {stored}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        json!({ "lamports": u64::MAX, "source": key(1).to_string(), "destination": key(2).to_string() })
+    );
+    assert_eq!(memo.instruction_type.as_deref(), Some("Memo"));
+    assert_eq!(memo.decoded_data.as_ref().unwrap()["memo"], "paid ✔");
+    assert_eq!((broken.instruction_type.as_deref(), &broken.decoded_data), (None, &None), "a decode error leaves the row undecoded");
+    // The block's own System row (a Transfer cut short) is the second error.
+    assert_eq!(registry.metrics().decoder("system"), Some(counts(1, 2)));
+    assert_eq!(registry.metrics().decoder("memo"), Some(counts(1, 0)));
 }
 
 /// A caller's decoder for the System program, to check the defaults never
