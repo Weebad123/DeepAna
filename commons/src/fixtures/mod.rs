@@ -582,7 +582,7 @@ impl FixtureSet {
         // 1. The directory.
         let Some(dir) = &config.fixtures_dir else {
             return Err(CommonsError::Internal(
-                "fixture set loaded without a fixtures directory (only verify has one)".into(),
+                "fixture set loaded without a fixtures directory (only verify and publish have one)".into(),
             ));
         };
         real_dir(dir, FIXTURES_DIR)?;

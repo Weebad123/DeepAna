@@ -20,10 +20,22 @@
 //! | [`table`]     | [`PrismTable`], [`TableKind`], the four Arrow schemas          |
 //!
 //! Refreshing re-registers every table, which is what makes new files
-//! visible: DataFusion caches each table's file listing and, by default,
-//! never expires it. A table whose directory appears after startup is
-//! registered on the next refresh; one whose directory disappears is
-//! deregistered.
+//! visible: a table is registered over the files its directory holds at
+//! that moment ([`PrismTable::data_files`]). A table whose directory appears
+//! after startup is registered on the next refresh; one whose directory
+//! disappears is deregistered.
+//!
+//! # Compaction is invisible
+//!
+//! PRISM's compactor merges a run of small files into one and deletes the
+//! small ones after a grace period. In between, both are on disk with the
+//! same rows. A registration leaves out every file whose slot range lies
+//! inside a strictly larger file's range (PRISM's own rule,
+//! `prism::compaction::superseded_by`), so a query reads each row once,
+//! before, during and after a merge. The rule is applied per date
+//! directory, where a merged file sits with its inputs. A query planned
+//! against an older
+//! registration that reaches a deleted file is retried by the engine.
 //!
 //! A pass registers the tables in [`REGISTRATION_ORDER`], `slots` last.
 //! FORGE decides that a slot is visible by watching `MAX(slot)` in
@@ -353,26 +365,36 @@ impl PrismCatalog {
 /// mid-walk (a PRISM rollback) are skipped; symlinked directories are not
 /// followed.
 fn count_parquet_files(dir: &Path) -> LensResult<usize> {
+    Ok(list_parquet_files(dir)?.len())
+}
+
+/// The `.parquet` files [`count_parquet_files`] counts, in walk order.
+pub(crate) fn list_parquet_files(dir: &Path) -> LensResult<Vec<std::path::PathBuf>> {
+    let mut files = Vec::new();
+    walk_parquet_files(dir, &mut files)?;
+    Ok(files)
+}
+
+fn walk_parquet_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> LensResult<()> {
     let io_err = |path: &Path, err| LensError::io(path.display().to_string(), err);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io_err(dir, err)),
     };
-    let mut count = 0;
     for entry in entries {
         let entry = entry.map_err(|err| io_err(dir, err))?;
         let path = entry.path();
         let file_type = entry.file_type().map_err(|err| io_err(&path, err))?;
         if file_type.is_dir() {
-            count += count_parquet_files(&path)?;
+            walk_parquet_files(&path, files)?;
         } else if path.is_file()
             && path.to_str().is_some_and(|name| name.ends_with(PARQUET_FILE_EXTENSION))
         {
-            count += 1;
+            files.push(path);
         }
     }
-    Ok(count)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

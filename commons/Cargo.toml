@@ -21,6 +21,8 @@ tokio = { workspace = true, features = ["rt"] }
 # The optional live LENS stage (`--lens-url`). Already in the build through
 # PRISM and FORGE, with the same TLS stack.
 reqwest = { workspace = true }
+# publish/: writes index.json. Already in the build through PRISM.
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -28,5 +30,4 @@ arrow-schema = { workspace = true }
 # Tests only: engine fidelity runs the same SQL through LENS's own
 # QueryEngine over Parquet files PRISM's writer produced.
 lens = { path = "../lens" }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

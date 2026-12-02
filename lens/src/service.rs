@@ -28,6 +28,13 @@
 //! `HELIUS_API_KEY`. It is built before [`start`] returns, so a missing key
 //! (or a change log another process holds) fails the start, not later.
 //!
+//! PRISM's compactor runs next to it with
+//! [`CompactionConfig::default`](prism::compaction::CompactionConfig)
+//! (merging settled files every 5 minutes, no retention), and the catalog
+//! keeps the merges invisible to queries. It is best-effort: it is not
+//! supervised, so a compaction failure never stops LENS. Its stats are at
+//! [`Lens::compaction`].
+//!
 //! # Lifecycle
 //!
 //! LENS runs on a **child** of the host's token. Supervision is fail-stop:
@@ -39,8 +46,9 @@
 //! cancelled by LENS.
 //!
 //! Once LENS's token is cancelled, PRISM is told to stop (it drains its
-//! channel, flushes and saves its cursor) and the catalog refresh stops.
-//! [`Lens::wait`] waits for both and returns the first failure.
+//! channel, flushes and saves its cursor), and the catalog refresh and the
+//! compactor (after the merge in progress) stop. [`Lens::wait`] waits for
+//! all three and returns the first failure.
 //!
 //! Dropping a [`Lens`] without calling `wait` cancels its token.
 
@@ -53,6 +61,7 @@ use axum::Router;
 use prism::adapter::ChainAdapter;
 use prism::changelog::{ChangeLog, LocalChangeLog};
 use prism::commitment::CommitmentTracker;
+use prism::compaction::{CompactionConfig, CompactionHandle, Compactor};
 use prism::ingestor::{Cluster, Ingestor, IngestorConfig, helius_api_key_from_env, helius_solana_adapter};
 use prism::storage::TableKind;
 use prism::storage::partition::CHAIN_DIR;
@@ -142,6 +151,8 @@ pub struct Lens {
     /// Cancels `token` if the handle is dropped without [`Lens::wait`].
     guard: Option<DropGuard>,
     supervisor: JoinHandle<LensResult<()>>,
+    /// `Some` when PRISM runs.
+    compaction: Option<CompactionHandle>,
 }
 
 impl std::fmt::Debug for Lens {
@@ -166,12 +177,22 @@ impl Lens {
         // A child: a failure of ours never cancels the host.
         let token = token.child_token();
         let refresh = engine.start_catalog_refresh(config.catalog_refresh_interval_secs());
+        let compactor = ingestor
+            .as_ref()
+            .map(|ingestor| {
+                let ctx = Arc::new(ingestor.compaction_context(None));
+                Compactor::new(CompactionConfig::default(), ctx, config.data_dir())
+            })
+            .transpose()
+            .map_err(|err| LensError::prism("startup", err))?;
+        let compaction = compactor.as_ref().map(Compactor::handle);
+        let compactor = compactor.map(|compactor| tokio::spawn(compactor.run(token.child_token())));
         let prism = ingestor.map(|ingestor| {
             let stop = ingestor.shutdown_token();
             let task = tokio::spawn(async move { ingestor.run().await });
             (task, stop)
         });
-        let supervisor = tokio::spawn(supervise(Arc::clone(&engine), refresh, prism, token.clone()));
+        let supervisor = tokio::spawn(supervise(Arc::clone(&engine), refresh, prism, compactor, token.clone()));
 
         tracing::info!(
             data_dir = %config.data_dir().display(),
@@ -185,7 +206,13 @@ impl Lens {
             guard: Some(token.clone().drop_guard()),
             token,
             supervisor,
+            compaction,
         })
+    }
+
+    /// The compactor's stats, when PRISM runs.
+    pub fn compaction(&self) -> Option<&CompactionHandle> {
+        self.compaction.as_ref()
     }
 
     /// The HTTP API (`POST /query`, `GET /health`). Every call builds a new
@@ -228,6 +255,7 @@ async fn supervise(
     engine: Arc<QueryEngine>,
     mut refresh: JoinHandle<()>,
     mut prism: Option<PrismTask>,
+    compactor: Option<JoinHandle<()>>,
     token: CancellationToken,
 ) -> LensResult<()> {
     let mut failure: Option<LensError> = None;
@@ -287,6 +315,12 @@ async fn supervise(
         if let Err(err) = refresh.await {
             tracing::warn!(error = %err, "catalog refresh task did not stop cleanly");
         }
+    }
+    // Best-effort: its token is a child of `token`, cancelled above.
+    if let Some(compactor) = compactor
+        && let Err(err) = compactor.await
+    {
+        tracing::warn!(error = %err, "compactor did not stop cleanly");
     }
     match failure {
         None => {

@@ -27,8 +27,8 @@ files PRISM has added since the last scan.
 | Module | What it does |
 |--------|--------------|
 | `config` | `LensConfig`, read once from `LENS_*` environment variables and validated at startup. It can't be changed after loading. |
-| `catalog` | `PrismCatalog` registers each PRISM table under the `solana` schema with a fixed Arrow schema that mirrors PRISM's UDM. A refresh re-registers every table so new files become visible, adds tables whose directory has appeared, and drops tables whose directory has gone. `slots` is registered last, so once `MAX(slot)` shows new data (what FORGE's visibility gate watches), every other table has been refreshed too. |
-| `engine` | `QueryEngine` owns the DataFusion session and the catalog. Statements are planned read-only, so DDL, DML, `COPY` and `SET` are rejected. Each query is capped at `max_query_rows`, `query_timeout_secs`, and a memory pool that spills to disk. |
+| `catalog` | `PrismCatalog` registers each PRISM table under the `solana` schema with a fixed Arrow schema that mirrors PRISM's UDM. Each table is registered over an explicit list of its `.parquet` files, without the ones a compaction has superseded (see [Compaction](#compaction)). A refresh re-registers every table so new files become visible, adds tables whose directory has appeared, and drops tables whose directory has gone. `slots` is registered last, so once `MAX(slot)` shows new data (what FORGE's visibility gate watches), every other table has been refreshed too. |
+| `engine` | `QueryEngine` owns the DataFusion session and the catalog. Statements are planned read-only, so DDL, DML, `COPY` and `SET` are rejected. Each query is capped at `max_query_rows`, `query_timeout_secs`, and a memory pool that spills to disk. A query that fails because a data file it was planned over has been deleted is run once more after a catalog refresh, within the same timeout (`store` makes such a file an error rather than an empty read). |
 | `result` | `QueryResult` holds the Arrow batches. `serialize` turns them into JSON or CSV. 64-bit integers stay exact and timestamps are RFC 3339. |
 | `api` | The axum router, `serve` and `shutdown_signal`. Shutdown lets in-flight requests finish, then stops the refresh task. |
 | `error` | `LensError`, the single error type every module returns. Each variant has a stable `kind()` that appears in logs and API errors. |
@@ -49,6 +49,37 @@ With `--parquet-directory`, PRISM's ingestor runs in the same process. It
 follows the Solana devnet tip and writes its tables, cursor and skip log
 under the given directory, and LENS uses that directory as `LENS_DATA_DIR`. 
 Ctrl-C or SIGTERM stops both, and so does either one failing.
+
+PRISM's compactor runs with it, with PRISM's defaults: every 5 minutes it
+merges settled files (at least 10,000 slots below the finalized slot) into
+files of about 128 MiB and deletes the merged inputs 120 s later. It never
+deletes old data: retention is off. It is best-effort, so a compaction
+failure is logged and retried, and never stops LENS. See PRISM's README.
+
+## Compaction
+
+PRISM writes one file per table per flush, and its compactor later
+replaces runs of them with one merged file, `{prefix}_{lowest from}_{highest to}.parquet`
+in the same `date=` directory. Queries never see that happen:
+
+- **No row twice.** For a while both the merged file and its inputs are on
+  disk. A refresh registers each table over an explicit list of files that
+  leaves out every file whose slot range (from its name) lies inside a
+  strictly larger range of a file in the same `date=` directory: the
+  inputs of a merge. It is the rule the
+  compactor deletes by, `prism::compaction::superseded_by`, so the two
+  always agree. A file whose name is not PRISM's is kept.
+- **No row missing.** A query planned against an older registration can
+  reach for an input that has since been deleted (or a `date=` directory
+  that retention removed). DataFusion would read a listed file that is gone
+  as empty. LENS's object store makes that an error instead, and the engine
+  refreshes the catalog and runs the query once more, in the time left. It
+  counts as one query, and adds one to `vanished_file_retries` in
+  `/health`.
+
+A table is registered over its directory only while it has no file yet. A
+query stats each file it plans over, one call per file, which is why
+compaction matters to query planning as well as to the file count.
 
 ## Configuration
 
@@ -94,7 +125,8 @@ with a status code that says whose fault the failure was:
 ### `GET /health`
 
 Always returns 200. The verdict is in `status`, alongside per-table
-registration and file counts, catalog refresh stats and query metrics:
+registration and file counts, catalog refresh stats and query metrics
+(including `engine.vanished_file_retries`, see [Compaction](#compaction)):
 
 | `status` | When |
 |----------|------|

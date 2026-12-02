@@ -4080,6 +4080,7 @@ dependencies = [
  "axum",
  "chrono",
  "datafusion",
+ "futures-util",
  "http-body-util",
  "prism",
  "serde",

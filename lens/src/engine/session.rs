@@ -52,6 +52,9 @@ use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsume
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
+use url::Url;
+
+use super::store::VanishedFileIsAnError;
 use crate::config::LensConfig;
 use crate::error::{LensError, LensResult};
 
@@ -145,6 +148,10 @@ pub fn create_session_with(
         .with_disk_manager_builder(disk_manager)
         .build_arc()
         .map_err(|err| LensError::config("datafusion_runtime", err.to_string()))?;
+    // A data file deleted since its table was registered fails the query
+    // instead of silently reading as empty (see `store`).
+    let file_url = Url::parse("file://").expect("a valid URL");
+    runtime.register_object_store(&file_url, Arc::new(VanishedFileIsAnError::new()));
 
     tracing::info!(
         chain = %config.chain(),

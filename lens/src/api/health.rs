@@ -15,7 +15,7 @@
 //!   "catalog": {"total_refreshes": 128, "last_refresh_duration_ms": 4, "tables_failed": 0},
 //!   "engine": {"total_queries": 47, "successful_queries": 46, "failed_queries": 1,
 //!              "timed_out_queries": 0, "success_rate": 0.979, "last_query_duration_ms": 83,
-//!              "p50_duration_ms": 45, "p99_duration_ms": 312},
+//!              "p50_duration_ms": 45, "p99_duration_ms": 312, "vanished_file_retries": 0},
 //!   "uptime_secs": 3847
 //! }
 //! ```
@@ -100,6 +100,8 @@ pub struct EngineHealth {
     pub last_query_duration_ms: u64,
     pub p50_duration_ms: u64,
     pub p99_duration_ms: u64,
+    /// Queries retried after a compaction deleted a file under them.
+    pub vanished_file_retries: u64,
 }
 
 impl From<EngineMetricsSnapshot> for EngineHealth {
@@ -113,6 +115,7 @@ impl From<EngineMetricsSnapshot> for EngineHealth {
             last_query_duration_ms: snapshot.last_query_duration_ms,
             p50_duration_ms: snapshot.p50_duration_ms,
             p99_duration_ms: snapshot.p99_duration_ms,
+            vanished_file_retries: snapshot.vanished_file_retries,
         }
     }
 }
@@ -262,6 +265,7 @@ mod tests {
             last_query_duration_ms: 83,
             p50_duration_ms: 45,
             p99_duration_ms: 312,
+            vanished_file_retries: 0,
         };
         assert_eq!(EngineHealth::from(snapshot).success_rate, 0.979);
     }

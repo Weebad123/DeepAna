@@ -93,7 +93,8 @@ use crate::commitment::CommitmentTracker;
 use crate::decoder::DecoderRegistry;
 use crate::metadata::MetadataHandle;
 use crate::normalizer::{NormalizedBlock, Normalizer};
-use crate::reconcile::{InFlight, ReconcileContext, Reconciler, Rewind};
+use crate::compaction::CompactionContext;
+use crate::reconcile::{InFlight, ReconcileContext, ReconcileHandle, Reconciler, Rewind};
 use crate::slot_processor::{GapHandler, ProcessedSlot, SlotFetcher, SlotFetcherConfig, SlotProcessor};
 use crate::storage::{ParquetWriter, Storage, WriterMetrics};
 use crate::types::error::{PrismError, PrismResult};
@@ -445,6 +446,17 @@ impl Ingestor {
             cursor: self.cursor.clone(),
             tracker: Arc::clone(&self.commitment_tracker),
             genesis_hash: genesis_hash.into(),
+        }
+    }
+
+    /// The [`CompactionContext`] a [`Compactor`](crate::compaction::Compactor)
+    /// reads this pipeline through. Pass the reconciler's handle when one
+    /// runs, so compaction also stays at or below its `reconciled_through`.
+    pub fn compaction_context(&self, reconcile: Option<ReconcileHandle>) -> IngestorCompactionContext {
+        IngestorCompactionContext {
+            cursor: self.cursor.clone(),
+            tracker: Arc::clone(&self.commitment_tracker),
+            reconcile,
         }
     }
 
@@ -1115,5 +1127,40 @@ impl ReconcileContext for IngestorReconcileContext {
 
     fn genesis_hash(&self) -> String {
         self.genesis_hash.clone()
+    }
+}
+
+/// The ingestor's [`CompactionContext`]: the commitment tracker's *durable*
+/// finalized watermark (as for reconciling, what a restart starts from),
+/// the cursor's durable flush edge, and the reconciler's
+/// `reconciled_through` when one was given.
+#[derive(Clone)]
+pub struct IngestorCompactionContext {
+    cursor: IngestorCursor,
+    tracker: Arc<CommitmentTracker>,
+    reconcile: Option<ReconcileHandle>,
+}
+
+impl std::fmt::Debug for IngestorCompactionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngestorCompactionContext")
+            .field("durable_flush_slot", &self.cursor.durable_flush_slot())
+            .field("finalized_slot", &self.tracker.durable_finalized_slot())
+            .field("reconciled_through", &self.reconciled_through())
+            .finish()
+    }
+}
+
+impl CompactionContext for IngestorCompactionContext {
+    fn finalized_slot(&self) -> u64 {
+        self.tracker.durable_finalized_slot()
+    }
+
+    fn durable_flush_slot(&self) -> u64 {
+        self.cursor.durable_flush_slot()
+    }
+
+    fn reconciled_through(&self) -> Option<u64> {
+        self.reconcile.as_ref().map(|handle| handle.state().reconciled_through)
     }
 }

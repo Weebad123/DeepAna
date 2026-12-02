@@ -29,7 +29,8 @@
 //! - **A snapshot is not an atomic cut.** Each value is read independently;
 //!   two related counters may be one increment apart.
 //! - **Expose, don't duplicate.** Components that already keep stats (the
-//!   account resolver, the reconciler, the token metadata enricher) hand
+//!   account resolver, the reconciler, the token metadata enricher, the
+//!   compactor) hand
 //!   them in through [`Sources`] at snapshot time instead of reporting into
 //!   `Metrics` twice.
 //! - **Free text only in JSON.** Halt reason and last error are scrubbed with
@@ -44,6 +45,7 @@ use serde::Serialize;
 use solana_client::client_error::ClientErrorKind;
 
 use crate::account_resolver::ResolverMetricsSnapshot;
+use crate::compaction::CompactionStats;
 use crate::metadata::MetadataStats;
 use crate::reconcile::ReconcileStats;
 use crate::storage::partition::TableKind;
@@ -578,6 +580,7 @@ impl Metrics {
                 resolver: sources.resolver.as_ref().map(resolver_counters),
                 reconcile: sources.reconcile.as_ref().map(reconcile_counters),
                 metadata: sources.metadata.as_ref().map(MetadataStats::counters),
+                compaction: sources.compaction.as_ref().map(CompactionStats::counters),
             },
         }
     }
@@ -606,6 +609,7 @@ pub struct Sources {
     pub resolver: Option<ResolverMetricsSnapshot>,
     pub reconcile: Option<ReconcileStats>,
     pub metadata: Option<MetadataStats>,
+    pub compaction: Option<CompactionStats>,
 }
 
 /// A source's counters by name. Every value is a monotonic counter.
@@ -618,6 +622,8 @@ pub struct SourcesSnapshot {
     pub reconcile: Option<SourceCounters>,
     /// [`MetadataStats::counters`].
     pub metadata: Option<SourceCounters>,
+    /// [`CompactionStats::counters`].
+    pub compaction: Option<SourceCounters>,
 }
 
 fn resolver_counters(s: &ResolverMetricsSnapshot) -> SourceCounters {
@@ -796,10 +802,15 @@ mod tests {
                 ..Default::default()
             }),
             metadata: None,
+            compaction: Some(CompactionStats {
+                merges: 4,
+                ..Default::default()
+            }),
         };
         let s = m.snapshot(&sources);
         assert_eq!(s.sources.resolver.unwrap()["cache_hits"], 3);
         assert_eq!(s.sources.reconcile.unwrap()["rewinds"], 2);
+        assert_eq!(s.sources.compaction.unwrap()["merges"], 4);
     }
 
     #[test]

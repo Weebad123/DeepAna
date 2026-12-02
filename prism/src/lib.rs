@@ -1,4 +1,5 @@
 pub mod commitment;
+pub mod compaction;
 pub mod types;
 pub mod storage;
 pub mod normalizer;

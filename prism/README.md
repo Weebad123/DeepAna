@@ -38,6 +38,7 @@ downstream systems.
 | `account_resolver` | Completes token transfer rows: mint (for a plain `Transfer`), decimals and both owners come first from the transaction's own token balances (`TokenAccountIndex`), with no request; only transfers whose decimals are still unknown fall back to reading the mint account over RPC. `MintCache` ensures each mint is fetched from the RPC only once and remembers recent misses for a while. |
 | `commitment` | Tracks the boundary between `confirmed` and `finalized` slots and emits a `Final` event whenever the finalized watermark advances. `CommitmentTracker::spawn_persistent` keeps the watermark in `finality.json`, so a restart knows finality before its first poll and resumes announcing where it stopped. The tables have no `is_finalized` column (the schema is fixed): a row is final when its `slot` is at or below the latest `Final` watermark. |
 | `storage` | `Storage` is the backend trait. `ParquetWriter` buffers rows in memory and on each flush writes one file per table. `PartitionKey` computes the file paths. Flushes are all-or-nothing, and `rollback` removes slots at or above a given slot (e.g. after a fork). |
+| `compaction` | `Compactor` merges runs of settled flush files into files of about `target_bytes`, in their own `date=` directory, and (optionally) deletes old days. Runs as a background task next to the ingestor; best-effort. See [Compaction and retention](#compaction-and-retention). |
 | `changelog` | `ChangeLog`, the sink every change event goes through: `emit` records an event and returns its id, `flush` makes everything recorded durable. Three producers publish to it: the gap handler (`Skip`, as soon as a slot is found skipped or unreachable), the ingestor's writer task (`New`, one per slot once its files are on disk) and the commitment tracker (`Final`). `LocalChangeLog` appends them to `{data_dir}/changelog.jsonl`, see [The change log file](#the-change-log-file). |
 | `reconcile` | Checks finalized slots on disk against the finalized chain. `Reconciler` runs passes on a timer, classifies each slot of a window as ok, `orphaned`, `mismatched`, `missing`, `false_skip` or `unlogged_skip`, and when two passes agree asks the ingestor (through `Rewind`) to re-ingest from the lowest wrong slot, announcing it as a `Correction`. State lives in `reconcile.json`. See [Reconciliation](#reconciliation). |
 | `metadata` | Token name, symbol and URI from each mint's Metaplex metadata account, off the hot path. The writer task hints the mints of every flushed transfer; `MetadataEnricher` batches them, reads the accounts at the derived PDA (`pda`), validates them strictly (`parse`) and writes one row per mint, once, to `token_metadata` (`writer`). See [Token metadata](#token-metadata). |
@@ -262,6 +263,99 @@ let reconciler = Reconciler::new(
 let handle = reconciler.handle(); // stats() and state() for dashboards
 tokio::spawn(reconciler.run(shutdown.clone()));
 ```
+
+## Compaction and retention
+
+At the default 10 s flush interval PRISM writes up to 8,640 files per table
+per day. `Compactor` (`compaction/`) merges them. LENS runs one next to its
+in-process PRISM; any other host builds one from
+`Ingestor::compaction_context` (pass the reconciler's handle if one runs)
+and spawns `Compactor::run` with a `CancellationToken`. `Compactor::handle`
+gives its stats, also exposed through `metrics::Sources::compaction`.
+
+| `CompactionConfig` | Default | Valid | Meaning |
+|--------------------|---------|-------|---------|
+| `enabled` | `true` | | `false`: `run` returns at once |
+| `interval` | 300 s | > 0 | pause between passes |
+| `target_bytes` | 128 MiB | > 0 | a merge stops adding files once their sizes reach this |
+| `safety_slots` | 10,000 | ≥ 5,000 | how far below `min(finalized, durable flush edge)` the boundary is |
+| `delete_grace` | 120 s | any | how long merged inputs stay on disk after the merge is published |
+| `retention_days` | `None` | `None` or ≥ 35 | delete `date=` directories older than this many days |
+
+One pass:
+
+1. Delete stale `*.compact.tmp` files (a merge a crash interrupted).
+2. Work out the **boundary**: `min(finalized, durable flush edge) -
+   safety_slots`, and at most the reconciler's `reconciled_through` when
+   one runs. While the finalized watermark is unknown (0), nothing is
+   compacted. `finality.json` is never assumed to exist.
+3. List every data file (never `token_metadata/`). A file whose slot range
+   lies inside a strictly larger range of a file in the same table and
+   date directory is a merge's input (`superseded_by`): never merged again,
+   and scheduled for deletion. Only the same directory: a merged range can
+   span slots of a `date=1970-01-01` batch (slots without a block time),
+   which it must not hide.
+4. For each table and date directory, take the files with `to_slot` at or
+   below the boundary, in `from_slot` order, and pack consecutive files
+   until their sizes reach `target_bytes`. A run of one file is left alone.
+5. Merge each run by streaming its batches, in order, through PRISM's own
+   writer properties (SNAPPY) and table schema into
+   `{prefix}_{lowest from}_{highest to}.parquet.compact.tmp` in the same
+   date directory. The rows written must equal the inputs' total. Then
+   fsync, rename to `{prefix}_{lowest from}_{highest to}.parquet`, and
+   fsync the directory.
+6. Delete the inputs whose `delete_grace` has passed, if their merged file
+   is still there.
+7. With `retention_days = N`, delete whole `date=` directories older than
+   today (UTC) minus N days, oldest first.
+
+What it guarantees:
+
+- **Every row, exactly.** No dedupe (rows duplicated by a crash replay stay
+  duplicated), no reordering within a file, the same schema and
+  compression.
+- **The layout's names.** A merged file is named and placed like a flush
+  file, so `rollback`, the reconciler and `lowest_stored_slot`, which read
+  slot ranges from names, are unchanged, and so is `Storage::rollback`.
+- **Out of rollback's way.** A restart rolls back from the durable flush
+  edge + 1, and a reconcile rewind targets a slot above
+  `reconciled_through` and at most 5,000 slots below the cursor (the
+  default `max_depth_below_cursor`), all above the boundary.
+- **Crash-safe.** A crash leaves either the inputs alone, or the merged
+  file and (some of) its inputs, which a reader that leaves superseded
+  files out (LENS) sees as the same rows. The next pass deletes temp files
+  and finishes the deletes.
+- **Best-effort.** A failed pass is logged, counted (`passes_failed`,
+  `last_error`) and retried at the next interval. It never stops
+  ingestion or serving. A failed merge publishes nothing.
+
+Retention never deletes a table's newest date directory or the table
+directory itself, never enters `token_metadata/`, and keeps any date
+directory that holds a file above the boundary. Slots without a
+`block_time` are filed under `date=1970-01-01` whatever their slot, so
+that check is what keeps such a directory from being deleted on sight.
+
+### What ORACLE and FORGE read, and the 35-day minimum
+
+`retention_days` must be at least 35 (`MIN_RETENTION_DAYS`). What the other
+services read from LENS, from their code:
+
+| Reader | Reaches back | Covered by 35 days? |
+|--------|--------------|---------------------|
+| ORACLE `/query`, `/ask`, `/drill` | at most `ORACLE_MAX_SLOT_SPAN` slots: default 216,000 (about 1 day), maximum 6,480,000 (30 days at 400 ms a slot, about 34 at 450 ms) | yes, at any setting |
+| ORACLE profiles | at most 2,000,000 slots (`profile::MAX_WINDOW_SLOTS`, about 9 days); default 50,000 | yes |
+| ORACLE quality checks | at most 100,000 slots (`quality::MAX_WINDOW_SLOTS`) | yes |
+| ORACLE digests | 50 buckets: about 4 hours at the default `ORACLE_BUCKET_SECS` | yes at the default; with `ORACLE_BUCKET_SECS` above about 60,000 s (16.8 h), 50 buckets pass 35 days |
+| ORACLE anomaly baseline | `ORACLE_BASELINE_BUCKETS × ORACLE_BUCKET_SECS`: 1 day by default, up to 2,016 days | yes at the default; a baseline configured longer than the retention simply has fewer buckets, as a young deployment does, since the runner starts from `MIN(slot)` of `solana.slots` |
+| ORACLE `first_seen_mint` / `first_seen_program` | `MIN(slot)` over all history up to the scanned range | **no**: with retention it means "first seen within the retained data". A mint last seen before the cutoff is reported again when it reappears |
+| FORGE alerts | from each alert's `last_evaluated_slot` forward, in ranges of at most 1,000 slots; new alerts start at `MAX(slot)` | yes, unless FORGE is down for longer than the retention: slots deleted while it was down are evaluated as empty |
+| FORGE saved queries (`GET /q/{name}`) | whatever their SQL reads | the query author's choice |
+
+So with the defaults, nothing either service reads automatically is older
+than about 9 days. 35 days covers ORACLE's largest configurable query span
+with margin for slots slower than 400 ms. The two cases it cannot cover
+are the first-seen detectors' meaning (which unbounded history defines)
+and a FORGE outage longer than the retention.
 
 ## Token metadata
 

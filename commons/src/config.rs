@@ -284,7 +284,8 @@ pub struct CommonsConfig {
     pub repo_root: PathBuf,
     /// `repo_root/artifacts`, canonical.
     pub artifacts_dir: PathBuf,
-    /// `repo_root/fixtures`, canonical. `Some` only for `verify`.
+    /// `repo_root/fixtures`, canonical. `Some` for `verify` and `publish`,
+    /// which verifies what it publishes.
     pub fixtures_dir: Option<PathBuf>,
     pub format: OutputFormat,
     pub log_level: LogLevel,
@@ -336,10 +337,15 @@ impl CommonsConfig {
             }
             CliCommand::Publish(args) => {
                 let base = Base::from_common(&args.common)?;
+                let fixtures_dir = existing_dir(
+                    "--repo-root",
+                    &base.repo_root.join(FIXTURES_DIR),
+                    "fixtures directory",
+                )?;
                 let out = publish_out(&args.out, &base.repo_root)?;
                 Ok(Invocation {
                     config: base.into_config(
-                        None,
+                        Some(fixtures_dir),
                         None,
                         Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
                     ),
@@ -755,10 +761,15 @@ mod tests {
         assert_eq!(field_of(&e), "--repo-root");
         assert_eq!(e.exit_code(), EXIT_USAGE);
 
-        // Verify needs fixtures/, publish doesn't.
+        // Verify and publish both need fixtures/: publish verifies too.
         fs::create_dir(t.path().join(ARTIFACTS_DIR)).unwrap();
         let e = run(&["verify", s(&t.path().join(ARTIFACTS_DIR)), "--repo-root", s(t.path())])
             .unwrap_err();
+        assert!(e.to_string().contains("fixtures"), "{e}");
+        let out = tempfile::tempdir().unwrap();
+        let e = run(&["publish", "--out", s(&out.path().join("site")), "--repo-root", s(t.path())])
+            .unwrap_err();
+        assert_eq!(field_of(&e), "--repo-root");
         assert!(e.to_string().contains("fixtures"), "{e}");
     }
 
@@ -859,7 +870,10 @@ mod tests {
                 out: fs::canonicalize(dest.path()).unwrap().join("site")
             }
         );
-        assert_eq!(inv.config.fixtures_dir, None);
+        assert_eq!(
+            inv.config.fixtures_dir,
+            Some(fs::canonicalize(r.path()).unwrap().join(FIXTURES_DIR))
+        );
         assert_eq!(inv.config.lens_url, None);
         assert!(!out.exists(), "config must not create anything");
     }

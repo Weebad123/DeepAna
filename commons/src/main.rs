@@ -1,9 +1,17 @@
 //! `commons verify <path>...`: discover, load and verify artifacts, print
 //! the report, exit with its code.
 //!
-//! Exit codes: 0 every artifact passed, 1 an artifact or the fixtures are
-//! wrong, 2 the invocation is wrong, 3 the machine or the verifier failed.
-//! Nothing is written but stdout and stderr.
+//! `commons publish --out <DIR>`: verify the approved (`verified` and
+//! `official`) artifacts the same way and, only if all of them pass, write
+//! them and `index.json` to `<DIR>` (see `commons::publish`). Prints the
+//! index (`--format json`) or a summary.
+//!
+//! Exit codes, for both: 0 every artifact passed (and, for publish, `<DIR>`
+//! was written), 1 an artifact or the fixtures are wrong, or an approved
+//! artifact failed verification or changed while publishing, 2 the
+//! invocation is wrong, 3 the machine or the verifier failed. `verify`
+//! writes nothing but stdout and stderr; `publish` writes only `<DIR>`, and
+//! never leaves it half written.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,7 +19,9 @@ use std::sync::Arc;
 use clap::Parser;
 use commons::config::{Cli, Command, CommonsConfig, CommonsError, OutputFormat};
 use commons::fixtures::FixtureSet;
+use commons::config::echo;
 use commons::manifest;
+use commons::publish;
 use commons::verify::{Pipeline, PrismBackend};
 
 fn exit(code: i32) -> ExitCode {
@@ -59,8 +69,27 @@ fn main() -> ExitCode {
             };
             run().unwrap_or_else(|e| fail(&e))
         }
-        Command::Publish { .. } => fail(&CommonsError::Internal(
-            "publish is not implemented in this build".into(),
-        )),
+        Command::Publish { out } => {
+            // As for verify: the pipeline reports panics itself.
+            std::panic::set_hook(Box::new(|_| {}));
+            let run = || -> Result<ExitCode, CommonsError> {
+                let index = publish::publish(&config, &out, Arc::new(PrismBackend))?;
+                match config.format {
+                    OutputFormat::Json => print!("{}", index.render()?),
+                    OutputFormat::Text => {
+                        println!(
+                            "commons publish: published {} artifact(s) to '{}'",
+                            index.entries.len(),
+                            echo(&out.to_string_lossy())
+                        );
+                        for e in &index.entries {
+                            println!("  {} {}", e.label(), e.artifact_id);
+                        }
+                    }
+                }
+                Ok(exit(commons::config::EXIT_OK))
+            };
+            run().unwrap_or_else(|e| fail(&e))
+        }
     }
 }

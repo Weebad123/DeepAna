@@ -30,10 +30,21 @@
 //!
 //! The `date=YYYY-MM-DD` directories are not declared as a partition column:
 //! the table's columns are exactly PRISM's, and every file is still found,
-//! since listing is recursive.
+//! since the walk that lists them is recursive.
+//!
+//! # Files
+//!
+//! A table is registered over an explicit list of files, taken at
+//! registration ([`PrismTable::data_files`]), rather than over its
+//! directory: files a compaction has superseded must be left out, which a
+//! directory listing cannot do. A table with no file yet is registered over
+//! its directory, which reads as empty.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use prism::compaction::superseded_by;
+use prism::storage::PartitionKey;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -310,12 +321,65 @@ impl PrismTable {
         Ok(table_url.with_table_ref(self.kind.table_reference()))
     }
 
-    /// The [`ListingTable`] for the table's current directory, with the
-    /// fixed schema. Lists no files: DataFusion does that at query time.
+    /// The table's `.parquet` files, at any depth, sorted, without those a
+    /// compaction superseded: a file whose name gives a slot range that lies
+    /// inside a strictly larger range of another file in the same directory
+    /// ([`superseded_by`], the rule PRISM's compactor deletes by). A file
+    /// whose name is not PRISM's `{prefix}_{from}_{to}.parquet` is kept.
+    pub fn data_files(&self) -> LensResult<Vec<PathBuf>> {
+        let mut files = super::list_parquet_files(&self.dir)?;
+        files.sort();
+        let mut by_dir: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, Option<(u64, u64)>)>> =
+            std::collections::BTreeMap::new();
+        for path in files {
+            let range = path.file_name().and_then(|n| n.to_str()).and_then(PartitionKey::parse_file_name).and_then(
+                |parsed| (parsed.table.as_str() == self.kind.table_name()).then_some((parsed.from_slot, parsed.to_slot)),
+            );
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            by_dir.entry(dir).or_default().push((path, range));
+        }
+        let mut kept = Vec::new();
+        for entries in by_dir.into_values() {
+            let named: Vec<(u64, u64)> = entries.iter().filter_map(|(_, range)| *range).collect();
+            let mut superseded = superseded_by(&named).into_iter();
+            for (path, range) in entries {
+                if range.is_none() || superseded.next().is_some_and(|by| by.is_none()) {
+                    kept.push(path);
+                }
+            }
+        }
+        kept.sort();
+        Ok(kept)
+    }
+
+    /// `file:///.../{name}.parquet` for one data file, tagged like
+    /// [`Self::listing_table_url`] and built the same way, so the path is
+    /// taken literally.
+    fn file_url(&self, path: &Path) -> LensResult<ListingTableUrl> {
+        let path = std::path::absolute(path).map_err(|err| LensError::io(path.display().to_string(), err))?;
+        let url = Url::from_file_path(&path).map_err(|()| {
+            LensError::catalog(
+                self.kind.table_name(),
+                format!("{} cannot be expressed as a file:// URL", path.display()),
+            )
+        })?;
+        let table_url = ListingTableUrl::try_new(url, None)
+            .map_err(|err| LensError::catalog(self.kind.table_name(), err))?;
+        Ok(table_url.with_table_ref(self.kind.table_reference()))
+    }
+
+    /// The [`ListingTable`] over the table's [data files](Self::data_files)
+    /// as they are now, with the fixed schema; over its directory when it
+    /// has none yet.
     pub fn listing_table(&self, ctx: &SessionContext) -> LensResult<ListingTable> {
-        let config = ListingTableConfig::new(self.listing_table_url()?)
-            .with_listing_options(self.listing_options(ctx))
-            .with_schema(self.schema());
+        let files = self.data_files()?;
+        let config = if files.is_empty() {
+            ListingTableConfig::new(self.listing_table_url()?)
+        } else {
+            let urls = files.iter().map(|path| self.file_url(path)).collect::<LensResult<Vec<_>>>()?;
+            ListingTableConfig::new_with_multi_paths(urls)
+        };
+        let config = config.with_listing_options(self.listing_options(ctx)).with_schema(self.schema());
         ListingTable::try_new(config).map_err(|err| LensError::catalog(self.kind.table_name(), err))
     }
 
@@ -330,8 +394,8 @@ impl PrismTable {
     /// The replacement is atomic: a query planned concurrently sees either
     /// the old table or the new one, never no table. A failure leaves the
     /// old one in place. Afterwards DataFusion's cached file listing for the
-    /// table is dropped: that cache never expires by default, so this is what
-    /// makes files PRISM wrote since the last registration visible.
+    /// table is dropped: that cache never expires by default, and it is
+    /// what a table with no file yet (registered over its directory) lists.
     pub fn register_with(&self, ctx: &SessionContext) -> LensResult<RegisterOutcome> {
         // 1. Nothing to read until PRISM's first flush of the table.
         if !self.dir_exists() {

@@ -80,7 +80,9 @@ pub fn schema_for(table: TableKind) -> SchemaRef {
 /// Name of the column every table is partitioned and rolled back by.
 const SLOT_COLUMN: &str = "slot";
 
-fn writer_properties() -> WriterProperties {
+/// SNAPPY, otherwise Parquet's defaults. The compactor writes merged files
+/// with these too.
+pub(crate) fn writer_properties() -> WriterProperties {
     WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .build()
@@ -465,7 +467,7 @@ fn read_rows_below(path: &Path, from_slot: u64) -> Result<RecordBatch, ParquetEr
 /// Every `.parquet` file under `root`, recursively, sorted. A missing root
 /// has none. The `token_metadata` table directory directly under `root` is
 /// not entered: its files are not keyed by slot and survive every rollback.
-fn list_parquet_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn list_parquet_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     let metadata_dir = root.join(TOKEN_METADATA_DIR);
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];

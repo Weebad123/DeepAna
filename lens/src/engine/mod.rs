@@ -21,6 +21,7 @@
 //! |---------------|---------------------------------------------------------------------|
 //! | `mod.rs`      | [`QueryEngine`], [`EngineMetrics`], [`EngineMetricsSnapshot`]; builds the [`QueryResult`] |
 //! | [`session`]   | [`create_session`], [`SessionSettings`]: DataFusion configuration and memory limits |
+//! | [`store`]     | [`VanishedFileIsAnError`]: the local file system, with a deleted data file an error |
 //!
 //! # Read-only
 //!
@@ -53,8 +54,18 @@
 //!
 //! A query whose caller stops waiting for it (e.g. the HTTP client hung up)
 //! counts as failed.
+//!
+//! # A file vanished
+//!
+//! PRISM's compactor replaces many small files with one merged file and
+//! deletes the small ones after a grace period. A query planned against a
+//! registration from before the merge can then reach for a deleted file,
+//! which fails it ([`store`]). [`QueryEngine::execute`] then refreshes the
+//! catalog and runs the query once more, within the same timeout; that
+//! counts as one query, and adds one to `vanished_file_retries`.
 
 pub mod session;
+pub mod store;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -74,6 +85,8 @@ pub use session::{
     DEFAULT_MAX_SPILL_BYTES, DEFAULT_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES, SessionSettings,
     create_session, create_session_with,
 };
+
+pub use store::{VanishedFile, VanishedFileIsAnError, is_vanished_file};
 
 use crate::catalog::{CatalogMetrics, PrismCatalog, RefreshReport, TableStatus};
 use crate::config::LensConfig;
@@ -117,6 +130,8 @@ pub struct EngineMetrics {
     p50_duration_ms: AtomicU64,
     /// 99th percentile of `recent_durations_ms`, updated after each query.
     p99_duration_ms: AtomicU64,
+    /// Queries run a second time because a data file vanished under them.
+    vanished_file_retries: AtomicU64,
     /// The last [`LATENCY_WINDOW`] durations of finished queries, whatever
     /// their outcome, oldest first.
     recent_durations_ms: Mutex<VecDeque<u64>>,
@@ -143,7 +158,12 @@ impl EngineMetrics {
             last_query_duration_ms: self.last_query_duration_ms.load(Ordering::Relaxed),
             p50_duration_ms: self.p50_duration_ms.load(Ordering::Relaxed),
             p99_duration_ms: self.p99_duration_ms.load(Ordering::Relaxed),
+            vanished_file_retries: self.vanished_file_retries.load(Ordering::Relaxed),
         }
+    }
+
+    fn record_vanished_file_retry(&self) {
+        self.vanished_file_retries.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_start(&self) {
@@ -200,6 +220,10 @@ pub struct EngineMetricsSnapshot {
     pub p50_duration_ms: u64,
     /// 99th percentile duration of the last [`LATENCY_WINDOW`] queries.
     pub p99_duration_ms: u64,
+    /// Queries run a second time, after a catalog refresh, because a data
+    /// file they were planned over had been deleted (a compaction). Each is
+    /// still one query in the counts above.
+    pub vanished_file_retries: u64,
 }
 
 impl EngineMetricsSnapshot {
@@ -327,23 +351,25 @@ impl QueryEngine {
     /// 5. **Execute** it under `query_timeout_secs`: failures are
     ///    [`LensError::QueryExecutionError`]s, an overrun is a
     ///    [`LensError::QueryTimeout`] and cancels the query.
-    /// 6. **Truncate** to `max_query_rows`, then count the outcome.
+    /// 6. **Retry once** if 3 or 5 failed because a data file had vanished
+    ///    ([`is_vanished_file`]): refresh the catalog and go back to 3, in
+    ///    the time left.
+    /// 7. **Truncate** to `max_query_rows`, then count the outcome.
     pub async fn execute(&self, sql: &str) -> LensResult<QueryResult> {
         let sql = validate_sql(sql)?;
         let query = InFlightQuery::start(&self.metrics);
+        let deadline = tokio::time::Instant::now() + self.config.query_timeout();
 
-        let task = SpawnedTask::spawn(run_query(
-            Arc::clone(&self.ctx),
-            sql.to_owned(),
-            self.config.max_query_rows(),
-        ));
-        // On timeout the task is dropped with the `timeout` future, which
-        // aborts it.
-        let result = match tokio::time::timeout(self.config.query_timeout(), task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(join_err)) => Err(LensError::query_execution(sql, join_error_reason(join_err))),
-            Err(_elapsed) => Err(LensError::query_timeout(sql, self.config.query_timeout_secs())),
-        };
+        let mut result = self.attempt(sql, deadline).await;
+        if let Err(err) = &result
+            && !matches!(err, LensError::QueryTimeout { .. })
+            && is_vanished_file(err)
+        {
+            self.metrics.record_vanished_file_retry();
+            tracing::info!(sql, error = %err, "a data file vanished under the query; refreshing the catalog and retrying once");
+            self.refresh_catalog();
+            result = self.attempt(sql, deadline).await;
+        }
 
         match result {
             Ok(mut result) => {
@@ -368,6 +394,22 @@ impl QueryEngine {
                 tracing::warn!(kind = err.kind(), error = %err, duration_ms, "query failed");
                 Err(err)
             }
+        }
+    }
+
+    /// Plan and run `sql` once, on its own task, until `deadline`.
+    async fn attempt(&self, sql: &str, deadline: tokio::time::Instant) -> LensResult<QueryResult> {
+        let task = SpawnedTask::spawn(run_query(
+            Arc::clone(&self.ctx),
+            sql.to_owned(),
+            self.config.max_query_rows(),
+        ));
+        // On timeout the task is dropped with the `timeout` future, which
+        // aborts it.
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_err)) => Err(LensError::query_execution(sql, join_error_reason(join_err))),
+            Err(_elapsed) => Err(LensError::query_timeout(sql, self.config.query_timeout_secs())),
         }
     }
 

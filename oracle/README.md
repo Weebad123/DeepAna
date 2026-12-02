@@ -1,0 +1,142 @@
+# oracle
+
+ORACLE is DeepAna's analysis service. It answers structured queries and
+short questions about on-chain activity, flags anomalies against a rolling
+baseline, and builds profiles, transaction and slot reports, digests and
+pipeline quality checks. LENS is its only data source. It uses no LLM, so
+the same request over the same data returns the same bytes.
+
+```text
+  client ──▶ POST /ask, /query, /drill, GET /profile/..., /anomalies, /digest, /quality
+                │
+                ▼
+  ┌─ ORACLE ─────────────────────────────────────────────┐
+  │  intent ─▶ spec     question ─▶ QuerySpec ─▶ one     │
+  │                     checked SELECT                   │──── SQL ───▶ LENS
+  │  profile, quality   fixed reports                    │◀── rows ────
+  │  detect, digest     background tasks: anomalies,     │
+  │                     periodic digests                 │
+  │  store              oracle.db (SQLite)               │
+  └──────────────────────────────────────────────────────┘
+```
+
+Clients never send SQL. Every statement ORACLE sends LENS is compiled from
+the catalog and parsed before it is sent, to prove it is exactly one
+`SELECT` over one table. Answers are exact: slots rather than times, and raw
+token amounts with no decimals applied.
+
+How ORACLE fits with PRISM, LENS and FORGE, and how a client gets from an
+answer row down to one transaction, is in
+[`src/oracle_to_other_services.md`](src/oracle_to_other_services.md).
+
+## Modules
+
+| Module | What it does |
+|--------|--------------|
+| `config` | `OracleConfig`, read once from `ORACLE_*` environment variables and validated at startup, and `OracleError`, the crate's error type. |
+| `catalog` | What ORACLE can measure, group and filter by, the four table schemas, the limits, and the names it knows for addresses. |
+| `spec` | Structured queries: checks a `QuerySpec` (measures, dimensions, filters, a slot window, order, limit) against the catalog, compiles it to one safe `SELECT`, runs it through LENS. `drill` returns the rows behind one answer row. |
+| `intent` | Turns a short question (`top 10 mints by transfers in the last hour`) into a `QuerySpec` with fixed templates. Pure: no LENS call. A question it doesn't recognise gets the nearest supported ones, never a guess. |
+| `detect` | The detector runner and the detectors. Scores the newest bucket against the median and MAD of the buckets before it, and flags first-seen mints and programs and failure-rate shifts. |
+| `profile` | Fixed reports about a mint, program or token account, and detail reports about one transaction (instruction tree, transfers, memos, logs, why it failed) or one slot. |
+| `quality` | Pipeline health checks: slot gaps, unresolved instruction types, transfers missing decimals or mints. |
+| `digest` | Periodic plain-language summaries of one window of slots, built from LENS, the stored anomalies and the latest quality report. |
+| `store` | `oracle.db`, ORACLE's own state: anomalies, digests, detector progress. Everything else comes from LENS on demand. |
+| `api` | The axum router. Every failure has one body, FORGE's shape plus a request id. |
+
+ORACLE reaches LENS through FORGE's `lens_client` module, so the two share
+one wire format and error classification.
+
+## Running
+
+`cargo run -p oracle` starts the `oracle` binary. It finds LENS at
+`--lens-url`, then `ORACLE_LENS_URL`, then `http://127.0.0.1:8080` (LENS's
+own default), and listens on `--bind`, then `ORACLE_BIND_ADDRESS`, then
+`127.0.0.1:8082`.
+
+```sh
+cargo run -p oracle                                    # LENS on this machine
+cargo run -p oracle -- --lens-url http://10.0.0.5:8080 --bind 0.0.0.0:9000
+```
+
+LENS does not have to be up when ORACLE starts: `/health` reports
+`degraded` until LENS answers. `deepana` runs ORACLE in its own process
+instead, under `/api/oracle`. The library itself never binds a socket or
+installs a tracing subscriber: a host calls `Oracle::start` and serves
+`Oracle::router`.
+
+## Configuration
+
+| Variable | Default | Valid values |
+|----------|---------|--------------|
+| `ORACLE_LENS_URL` | required by the library; the binary defaults to `http://127.0.0.1:8080` | `http(s)://host[:port][/path]`; no credentials, query or fragment |
+| `ORACLE_BIND_ADDRESS` | `127.0.0.1:8082` (binary only) | `ip:port`, port not 0 |
+| `ORACLE_DB_PATH` | `oracle.db` | regular file, or a missing file in an existing dir |
+| `ORACLE_LENS_TIMEOUT_SECS` | `35` | `1..=330` |
+| `ORACLE_MAX_ROWS` | `1000` | `1..=10000` |
+| `ORACLE_MAX_SLOT_SPAN` | `216000` | `150..=6480000` |
+| `ORACLE_DETECT_INTERVAL_SECS` | `60` | `10..=3600`, and at most `ORACLE_BUCKET_SECS` |
+| `ORACLE_BUCKET_SECS` | `300` | `60..=86400` |
+| `ORACLE_BASELINE_BUCKETS` | `288` | `5..=2016` |
+| `ORACLE_ANOMALY_THRESHOLD` | `3.5` | finite decimal, `1.0..=20.0` |
+| `ORACLE_DETECT_ENABLED` | `true` | `true` or `false` |
+| `ORACLE_LOG_LEVEL` | `info` | `error` `warn` `info` `debug` `trace` |
+
+A variable that is set but blank is rejected rather than treated as unset.
+
+## API
+
+| Route | Success |
+|-------|---------|
+| `POST /query` | 200 |
+| `POST /ask` | 200 |
+| `POST /drill` | 200 |
+| `GET /suggest?prefix=&limit=` | 200 |
+| `GET /templates` | 200 |
+| `GET /catalog` | 200 |
+| `GET /anomalies?metric=&subject=&since_bucket=&until_bucket=&limit=` | 200 |
+| `GET /detectors` | 200 |
+| `PATCH /detectors/{id}` | 200 |
+| `POST /detectors/{id}/reset-progress` | 200 |
+| `GET /profile/{kind}/{id}?window_slots=&as_of_slot=` | 200 |
+| `GET /profile/transaction/{signature}?slot=&window_slots=&as_of_slot=` | 200 |
+| `GET /profile/slot/{slot}?after_index=&limit=&as_of_slot=` | 200 |
+| `GET /quality?window_slots=&as_of_slot=&max_age_secs=` | 200 |
+| `GET /digest` | 200, 404 if none yet |
+| `GET /digest/preview?window_start=` | 200 |
+| `GET /digests?limit=` | 200 |
+| `GET /health` | 200 |
+
+```sh
+curl -s localhost:8082/ask -H 'content-type: application/json' \
+  -d '{"question": "top 10 mints by transfers in the last hour"}'
+```
+
+Every failure has one body:
+
+```json
+{"error": "invalid limit: must be 1..=10, got 11", "error_kind": "InvalidRequest", "field": "limit", "request_id": "…"}
+```
+
+`field` is present only when the failure names one.
+
+### `GET /health`
+
+Always returns 200. The verdict is in `status`, with a reason for anything
+short of healthy and sections for LENS, the detectors, the digester, the
+latest quality report and the store:
+
+| `status` | When |
+|----------|------|
+| `unhealthy` | LENS is unreachable, or the store can't be read |
+| `degraded` | LENS has no data yet; a detector or the digester is failing, retrying or ahead of the data; or the last quality report is `fail` |
+| `healthy` | Otherwise |
+
+## Tests
+
+Each module has integration tests in `tests/`; the `*_lens_test` files run
+the real LENS over Parquet files PRISM's writer made:
+
+```sh
+cargo test -p oracle
+```

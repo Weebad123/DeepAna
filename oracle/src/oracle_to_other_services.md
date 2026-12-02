@@ -67,12 +67,17 @@ The code is in `profile/transaction.rs` (types and the pure assembler), `profile
 
 ## How it runs
 
-ORACLE is a **library crate**. It has no binary, opens no port, and is started by a host process:
+ORACLE is a library with a thin binary. The library never binds a socket or installs a tracing subscriber; a host process starts it and serves its router:
 
 ```rust
 let oracle = oracle::Oracle::start(config, shutdown.clone()).await?;
 let app = axum::Router::new().nest("/oracle", oracle.router());
 ```
+
+Two hosts ship in this repository:
+
+- **The `oracle` binary** (`src/main.rs`) listens on `127.0.0.1:8082` (`--bind` or `ORACLE_BIND_ADDRESS` to change it) and finds LENS at `--lens-url`, then `ORACLE_LENS_URL`, then `http://127.0.0.1:8080`, LENS's own default. LENS does not have to be up when it starts.
+- **`deepana`** runs ORACLE in its own process, under `/api/oracle` on its one port.
 
 The host decides the port and the route prefix. ORACLE only needs LENS to be reachable.
 
@@ -88,4 +93,4 @@ Everything else has a default. See `config.rs` for the full list and ranges.
 
 ## Build order across the platform
 
-`prism` → `lens` → `forge` → `oracle`. Each crate depends only on what comes before it, and `oracle` and `forge` reach `lens` over HTTP through the shared `lens-client` crate.
+`prism` → `lens` → `forge` → `oracle`. Each crate depends only on what comes before it. `forge` and `oracle` reach `lens` over HTTP through one client, FORGE's `lens_client` module (`forge::lens_client::LensClient`); `oracle` depends on the `forge` crate for it, so both share one wire format and error classification. There is no separate `lens-client` crate.

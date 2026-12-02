@@ -115,6 +115,9 @@ pub fn render_prometheus(s: &MetricsSnapshot) -> String {
     if let Some(c) = &s.sources.metadata {
         source(o, "metadata", "Token metadata enricher", c);
     }
+    if let Some(c) = &s.sources.compaction {
+        source(o, "compaction", "Compactor", c);
+    }
 
     out
 }
@@ -250,6 +253,7 @@ mod tests {
             resolver: Some(ResolverMetricsSnapshot::default()),
             reconcile: Some(Default::default()),
             metadata: None,
+            compaction: Some(Default::default()),
         };
         let text = render_prometheus(&m.snapshot(&sources));
         let mut seen = std::collections::HashSet::new();
@@ -259,6 +263,7 @@ mod tests {
         }
         assert!(text.contains("prism_resolver_cache_hits_total 0\n"));
         assert!(text.contains("prism_reconcile_rewinds_total 0\n"));
+        assert!(text.contains("prism_compaction_merges_total 0\n"));
         assert!(text.ends_with('\n'));
     }
 }
