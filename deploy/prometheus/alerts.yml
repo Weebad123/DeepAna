@@ -1,0 +1,108 @@
+# Alert rules for DeepAna. Every series is described in docs/monitoring.md.
+#
+# Kept to a small PromQL subset, which deepana/tests/monitoring_test.rs
+# evaluates against simulated scrapes to prove each rule fires on its fault
+# and stays quiet on a healthy pipeline: one-line `expr`, selectors with `=`
+# matchers, numbers, `* `, the comparisons, `and`, `or`, and
+# `increase(...[5m])`. A rule outside that subset fails the test.
+groups:
+  - name: deepana
+    rules:
+      - alert: ScrapeTargetDown
+        expr: up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} at {{ $labels.instance }} cannot be scraped"
+          description: "The process is down or /metrics does not answer; nothing else from this target can alert."
+
+      - alert: MetricsSourceMissing
+        expr: deepana_metrics_source_up == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }}'s series are missing from the combined /metrics"
+
+      - alert: PipelineHalted
+        expr: prism_state{state="halted"} == 1
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "PRISM's ingestion pipeline has halted"
+          description: "No new slot will be ingested. The halt reason is in the log and the JSON metrics snapshot."
+
+      - alert: IngestStalled
+        expr: prism_last_processed_age_seconds > 60 and prism_lag_slots > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "PRISM has processed no slot for over a minute while the chain is {{ $value }} slots ahead"
+
+      - alert: ChainTipStale
+        expr: prism_tip_age_seconds > 60
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "The chain tip PRISM follows has not moved for over a minute (RPC down, or the cluster stalled)"
+
+      - alert: DataStale
+        expr: prism_last_flush_age_seconds > 120 and prism_durability_lag_slots > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "No new data has become queryable for over two minutes"
+          description: "The flush edge has not moved while the chain is ahead of it; LENS keeps serving old data."
+
+      - alert: FlushesFailing
+        expr: increase(prism_flushes_total{outcome="failed"}[5m]) > 0
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "PRISM flushes are failing; rows stay buffered and a few failures in a row halt the pipeline"
+
+      - alert: FinalityLagging
+        expr: prism_finality_lag_slots > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Finality trails the tip by {{ $value }} slots (about 32 is normal)"
+
+      - alert: CatalogRefreshStale
+        expr: lens_catalog_last_refresh_age_seconds > 3 * lens_catalog_refresh_interval_seconds
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "LENS has not refreshed its catalog for three intervals; new files are not queryable"
+
+      - alert: ServiceUnhealthy
+        expr: lens_health_status{status="unhealthy"} == 1 or forge_health_status{status="unhealthy"} == 1 or oracle_health_status{status="unhealthy"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A service's /health reports unhealthy"
+
+      - alert: HealthProbesStale
+        expr: forge_health_check_age_seconds > 30 or oracle_health_check_age_seconds > 30
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "The health probes behind /metrics have not been refreshed for 30 s; health_status is out of date"
+
+      - alert: WebhookDeliveriesStuck
+        expr: forge_outbox_oldest_pending_age_seconds > 300
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The oldest pending webhook delivery is over five minutes old"

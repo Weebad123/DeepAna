@@ -13,10 +13,12 @@
 //! | [`stream`]        | The one poller and `GET /api/stream` (SSE)                       |
 //! | [`commons_panel`] | `commons verify`, run in-process for the dashboard               |
 //! | [`demo_hook`]     | FORGE's demo alert and its webhook, `POST /demo/hook`            |
+//! | [`metrics`]       | `GET /metrics`: every service's Prometheus text, then DeepAna's  |
 
 pub mod app;
 pub mod commons_panel;
 pub mod config;
 pub mod demo_hook;
 pub mod layout;
+pub mod metrics;
 pub mod stream;

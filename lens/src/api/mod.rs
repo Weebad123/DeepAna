@@ -4,6 +4,7 @@
 //! |----------------|---------------------------------|------------|
 //! | `POST /query`  | [`query::query_handler`]        | [`query`]  |
 //! | `GET /health`  | [`health::health_handler`]      | [`health`] |
+//! | `GET /metrics` | [`metrics::metrics_handler`]    | [`metrics`] |
 //!
 //! [`serve`] runs the server and the catalog refresh task together, and
 //! stops both on one shutdown:
@@ -24,6 +25,7 @@
 //! handle here could only drift from it.
 
 pub mod health;
+pub mod metrics;
 pub mod query;
 
 use std::future::Future;
@@ -34,7 +36,8 @@ use axum::Router;
 use axum::routing::{get, post};
 use tokio::net::TcpListener;
 
-pub use health::{CatalogHealth, EngineHealth, HealthResponse, HealthStatus, compute_status, health_handler};
+pub use health::{CatalogHealth, EngineHealth, HealthResponse, HealthStatus, check, compute_status, health_handler};
+pub use metrics::{PrismView, metrics_handler, render_metrics};
 pub use query::{ApiError, ErrorBody, QueryRequest, error_message, parse_format, query_handler, status_for};
 
 use crate::config::LensConfig;
@@ -48,13 +51,22 @@ pub struct AppState {
     pub config: Arc<LensConfig>,
     /// When the server started, for `uptime_secs`.
     pub start_time: Instant,
+    /// PRISM's metrics, when PRISM runs in this process.
+    pub prism: Option<PrismView>,
 }
 
 impl AppState {
     /// State for `engine`, started now.
     pub fn new(engine: Arc<QueryEngine>) -> Self {
         let config = Arc::new(engine.config().clone());
-        Self { engine, config, start_time: Instant::now() }
+        Self { engine, config, start_time: Instant::now(), prism: None }
+    }
+
+    /// Serve `prism`'s series on `GET /metrics` too.
+    #[must_use]
+    pub fn with_prism(mut self, prism: PrismView) -> Self {
+        self.prism = Some(prism);
+        self
     }
 }
 
@@ -63,6 +75,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/query", post(query::query_handler))
         .route("/health", get(health::health_handler))
+        .route("/metrics", get(metrics::metrics_handler))
         .with_state(state)
 }
 

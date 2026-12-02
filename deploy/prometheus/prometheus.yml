@@ -1,0 +1,39 @@
+# Prometheus scrape configuration for DeepAna.
+#
+#   prometheus --config.file=deploy/prometheus/prometheus.yml
+#
+# Every 5 s, matching the health-probe refresh of FORGE and ORACLE
+# (forge::metrics::HEALTH_REFRESH_INTERVAL), so a scrape never sees probes
+# more than one interval old. See docs/monitoring.md.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  # The combined binary (`deepana --parquet-directory <DIR>`): one target
+  # serving LENS, PRISM, FORGE and ORACLE series on /metrics, default port
+  # 8099 ($DEEPANA_PORT).
+  - job_name: deepana
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8099"]
+
+  # The services run as separate binaries, at their default addresses. Keep
+  # either the job above or the three below, not both: the same series would
+  # be scraped twice.
+  - job_name: lens
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+  - job_name: forge
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8081"]
+  - job_name: oracle
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8082"]

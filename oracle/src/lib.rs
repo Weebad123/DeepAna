@@ -153,6 +153,8 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// When ORACLE started, for `uptime_secs`.
     pub start_time: Instant,
+    /// The last health probes, for `GET /metrics`.
+    pub health: Arc<forge::metrics::HealthCache<api::health::HealthProbes>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -208,6 +210,10 @@ pub struct Oracle {
     /// Cancels `token` if the handle is dropped without [`Oracle::wait`].
     guard: Option<DropGuard>,
     supervisor: JoinHandle<OracleResult<()>>,
+    /// Keeps the health probes `/metrics` reads fresh. Not supervised: it
+    /// serves monitoring only. Awaited by [`Oracle::wait`], as it holds the
+    /// state (and with it the store lock).
+    refresher: JoinHandle<()>,
 }
 
 impl std::fmt::Debug for Oracle {
@@ -313,6 +319,7 @@ impl Oracle {
             config: Arc::clone(&config),
             shutdown: token.clone(),
             start_time: Instant::now(),
+            health: Arc::default(),
         });
 
         // 8. Read-only startup check.
@@ -349,7 +356,14 @@ impl Oracle {
             already_cancelled = token.is_cancelled(),
             "ORACLE started"
         );
-        Ok(Self { state, guard: Some(token.clone().drop_guard()), token, supervisor })
+        let refresher = forge::metrics::spawn_refresher(Arc::clone(&state.health), token.clone(), {
+            let state = Arc::clone(&state);
+            move || {
+                let state = Arc::clone(&state);
+                async move { api::health::probe(&state).await }
+            }
+        });
+        Ok(Self { state, guard: Some(token.clone().drop_guard()), token, supervisor, refresher })
     }
 
     /// The HTTP API over this ORACLE's state. Every call builds a new router
@@ -379,6 +393,7 @@ impl Oracle {
             Ok(result) => result,
             Err(e) => Err(OracleError::task_failed(SUPERVISOR_TASK, join_reason(e))),
         };
+        let _ = (&mut self.refresher).await;
         // Stopped already; nothing left for the guard to cancel.
         if let Some(guard) = self.guard.take() {
             guard.disarm();

@@ -37,6 +37,7 @@ use super::finality_watermark::{Advance, FinalityWatermark};
 use crate::adapter::{ChainAdapter, ChainTip, CommitmentLevel};
 use crate::changelog::ChangeLog;
 use crate::types::error::{PrismError, PrismResult};
+use crate::metrics::EventType;
 use crate::types::event::ChangeEvent;
 
 /// How often the chain is polled when no interval is given.
@@ -232,6 +233,9 @@ impl FinalityPoller {
         }
         let event = ChangeEvent::finalized(slot, blockhash, self.announced);
         self.changelog.emit(event)?;
+        if let Some(metrics) = self.watermark.metrics() {
+            metrics.event_emitted(EventType::Final);
+        }
         self.announced = slot;
         Ok(())
     }

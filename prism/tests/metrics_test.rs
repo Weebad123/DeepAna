@@ -385,11 +385,23 @@ fn expected_series(s: &MetricsSnapshot) -> BTreeMap<String, Exp> {
         ("prism_flushed_slot", s.flushed_slot),
         ("prism_finalized_slot", s.finalized_slot),
         ("prism_lag_slots", s.lag_slots),
+        ("prism_durability_lag_slots", s.durability_lag_slots),
+        ("prism_finality_lag_slots", s.finality_lag_slots),
+        ("prism_buffered_slots", s.buffered_slots),
         ("prism_changelog_bytes", s.changelog_bytes),
         ("prism_changelog_segments", s.changelog_segments),
     ] {
         if let Some(v) = v {
             out.insert(key(name, &[]), Exp::Int(v));
+        }
+    }
+    for (name, ms) in [
+        ("prism_tip_age_seconds", s.tip_age_ms),
+        ("prism_last_processed_age_seconds", s.last_processed_age_ms),
+        ("prism_last_flush_age_seconds", s.last_flush_age_ms),
+    ] {
+        if let Some(ms) = ms {
+            out.insert(key(name, &[]), Exp::Secs(ms * 1_000));
         }
     }
     for (m, r) in &s.rpc {
@@ -677,7 +689,8 @@ fn monotonic_values(s: &MetricsSnapshot) -> BTreeMap<String, u64> {
         .filter(|(k, _)| {
             !k.starts_with("prism_state")
                 && !k.ends_with("_slot")
-                && !k.starts_with("prism_lag_slots")
+                && !k.ends_with("_slots")
+                && !k.ends_with("_age_seconds")
                 && !k.starts_with("prism_changelog_")
         })
         .map(|(k, e)| match e {
@@ -1040,7 +1053,10 @@ fn fixed_series_count() -> usize {
         + ProgramClass::COUNT * DecodeOutcome::COUNT
 }
 
-const GAUGES: usize = 7;
+/// The slot and changelog gauges, plus what is derived once all four slot
+/// gauges are known: two more lags and three ages. `buffered_slots` is never
+/// set below.
+const GAUGES: usize = 12;
 const RESOLVER_FIELDS: usize = 8;
 const RECONCILE_FIELDS: usize = 10;
 /// 13 plain counters, one per fetch error class, one per reject reason.
@@ -1168,6 +1184,8 @@ fn json_and_prometheus_carry_the_same_numbers() {
         ("flushed_slot", "prism_flushed_slot"),
         ("finalized_slot", "prism_finalized_slot"),
         ("lag_slots", "prism_lag_slots"),
+        ("durability_lag_slots", "prism_durability_lag_slots"),
+        ("finality_lag_slots", "prism_finality_lag_slots"),
         ("changelog_bytes", "prism_changelog_bytes"),
         ("changelog_segments", "prism_changelog_segments"),
         ("slots_processed", "prism_slots_processed_total"),
@@ -1175,6 +1193,8 @@ fn json_and_prometheus_carry_the_same_numbers() {
         assert_eq!(json[field].as_u64().unwrap().to_string(), parsed[&key(series, &[])], "{field}");
     }
     assert_eq!(json["lag_slots"], 10);
+    assert_eq!(json["durability_lag_slots"], 20);
+    assert_eq!(json["finality_lag_slots"], 50);
     for &meth in RpcMethod::ALL {
         let j = &json["rpc"][meth.as_str()];
         assert_eq!(
@@ -2002,4 +2022,52 @@ fn program_classes_agree_with_the_decoder_program_ids() {
     assert_eq!(ProgramClass::of("11111111111111111111111111111111"), ProgramClass::System);
     assert_eq!(ProgramClass::of(""), ProgramClass::Other);
     assert_eq!(ProgramClass::of("not-a-program"), ProgramClass::Other);
+}
+
+// ===========================================================================
+// Agreement with the system: an attached adapter meters itself
+// ===========================================================================
+
+/// [`ChainAdapter::attach_metrics`]: the adapter records every attempt into
+/// [`Metrics`] at the points it bumps its own counters, so the two always
+/// agree, and every error lands in the class the error really is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attached_adapter_records_exactly_what_its_own_counters_count() {
+    let cases: Vec<(&str, String, ErrorClass)> = vec![
+        ("http 500", serve(Some(HttpReply { status: 500, body: String::new() })).await, ErrorClass::Http),
+        ("http 429", serve(Some(HttpReply { status: 429, body: String::new() })).await, ErrorClass::RateLimited),
+        (
+            "json-rpc error",
+            serve(Some(HttpReply { status: 200, body: rpc_error_body(-32602, "Invalid params") })).await,
+            ErrorClass::Rpc,
+        ),
+        ("timeout", serve(None).await, ErrorClass::Timeout),
+    ];
+    for (name, url, expected) in cases {
+        let metrics = Metrics::new();
+        let adapter = adapter_for(&url);
+        adapter.attach_metrics(Arc::clone(&metrics));
+        // A second attach is ignored: the first sink keeps every count.
+        adapter.attach_metrics(Metrics::new());
+        for _ in 0..3 {
+            let _ = adapter.get_tip(CommitmentLevel::Confirmed).await.unwrap_err();
+        }
+        let own = adapter.metrics().snapshot();
+        let s = fresh_snapshot(&metrics);
+        let r = &s.rpc["getLatestBlockhash"];
+        assert_eq!(r.requests, own.requests, "{name}: requests");
+        assert_eq!(r.retries, own.retries, "{name}: retries");
+        assert_eq!(r.errors.values().sum::<u64>(), own.errors, "{name}: errors");
+        assert_eq!(r.errors[expected.as_str()], own.errors, "{name}: every error is {expected:?}");
+        assert_eq!(r.latency_us.count, own.requests, "{name}: one latency per attempt");
+        assert_eq!(s.rate_limit_wait_us.count, own.requests, "{name}: one wait per attempt");
+        assert_eq!(own.requests, 3 * 2, "{name}: max_retries is 1, so two attempts per call");
+        // No other method was touched.
+        for (method, other) in &s.rpc {
+            if *method != "getLatestBlockhash" {
+                assert_eq!(other.requests, 0, "{name}: {method}");
+            }
+        }
+        assert_render_agrees(&s);
+    }
 }

@@ -457,6 +457,11 @@ impl QueryEngine {
         self.lock_catalog().metrics()
     }
 
+    /// When the last catalog pass (registration or refresh) finished.
+    pub fn catalog_last_refresh(&self) -> Option<std::time::Instant> {
+        self.lock_catalog().last_refresh()
+    }
+
     /// The state of every table on disk and in the session.
     pub fn table_status(&self) -> LensResult<Vec<TableStatus>> {
         self.lock_catalog().table_status(&self.ctx)

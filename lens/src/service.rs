@@ -27,6 +27,11 @@
 //! It follows the Solana devnet tip through Helius and needs
 //! `HELIUS_API_KEY`. It is built before [`start`] returns, so a missing key
 //! (or a change log another process holds) fails the start, not later.
+//! [`LensServiceConfig::with_prism_adapter`] swaps Helius for any
+//! [`ChainAdapter`], so PRISM can run offline (tests).
+//!
+//! PRISM's [`Metrics`](prism::metrics::Metrics) are served by LENS's
+//! `GET /metrics`, after LENS's own series.
 //!
 //! PRISM's compactor runs next to it with
 //! [`CompactionConfig::default`](prism::compaction::CompactionConfig)
@@ -68,7 +73,7 @@ use prism::storage::partition::CHAIN_DIR;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::api::{self, AppState};
+use crate::api::{self, AppState, PrismView};
 use crate::config::{ENV_DATA_DIR, LensConfig};
 use crate::engine::QueryEngine;
 use crate::error::{LensError, LensResult};
@@ -81,17 +86,37 @@ pub const PRISM_TASK: &str = "prism";
 pub const CATALOG_REFRESH_TASK: &str = "catalog_refresh";
 
 /// What [`start`] needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LensServiceConfig {
     pub config: Arc<LensConfig>,
     /// Run PRISM's ingestor in-process, writing under `config.data_dir()`.
     pub run_prism: bool,
+    /// The chain PRISM reads when it runs; `None` is Helius devnet, from
+    /// `HELIUS_API_KEY`.
+    pub prism_adapter: Option<Arc<dyn ChainAdapter>>,
+}
+
+impl std::fmt::Debug for LensServiceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LensServiceConfig")
+            .field("config", &self.config)
+            .field("run_prism", &self.run_prism)
+            .field("prism_adapter", &self.prism_adapter.as_ref().map(|adapter| adapter.chain_id().to_owned()))
+            .finish()
+    }
 }
 
 impl LensServiceConfig {
     /// LENS alone, over a directory PRISM writes elsewhere.
     pub fn serve_only(config: LensConfig) -> Self {
-        Self { config: Arc::new(config), run_prism: false }
+        Self { config: Arc::new(config), run_prism: false, prism_adapter: None }
+    }
+
+    /// PRISM reads `adapter` instead of Helius. See [`build_ingestor_with`].
+    #[must_use]
+    pub fn with_prism_adapter(mut self, adapter: Arc<dyn ChainAdapter>) -> Self {
+        self.prism_adapter = Some(adapter);
+        self
     }
 
     /// What `lens --parquet-directory <DIR>` runs: create `DIR`'s table
@@ -105,7 +130,7 @@ impl LensServiceConfig {
         let config = LensConfig::load_with(|name| {
             if name == ENV_DATA_DIR { Some(dir.as_os_str().to_owned()) } else { lookup(name) }
         })?;
-        Ok(Self { config: Arc::new(config), run_prism: true })
+        Ok(Self { config: Arc::new(config), run_prism: true, prism_adapter: None })
     }
 }
 
@@ -131,6 +156,13 @@ pub async fn build_ingestor(data_dir: &Path) -> LensResult<Ingestor> {
     let api_key = helius_api_key_from_env().map_err(startup)?;
     let adapter: Arc<dyn ChainAdapter> =
         Arc::new(helius_solana_adapter(&api_key, PRISM_CLUSTER).await.map_err(startup)?);
+    build_ingestor_with(adapter, data_dir)
+}
+
+/// [`build_ingestor`] over `adapter` instead of Helius: the same change log,
+/// commitment tracker and ingestor config. Reads no environment.
+pub fn build_ingestor_with(adapter: Arc<dyn ChainAdapter>, data_dir: &Path) -> LensResult<Ingestor> {
+    let startup = |err: prism::types::error::PrismError| LensError::prism("startup", err);
     let changelog: Arc<dyn ChangeLog> =
         Arc::new(LocalChangeLog::open(data_dir, adapter.chain_id()).map_err(startup)?);
     let tracker = CommitmentTracker::spawn(Arc::clone(&adapter), Arc::clone(&changelog));
@@ -169,9 +201,13 @@ impl Lens {
     /// start the catalog refresh and PRISM under one supervisor. Must be
     /// called inside a Tokio runtime.
     pub async fn start(config: LensServiceConfig, token: CancellationToken) -> LensResult<Self> {
-        let LensServiceConfig { config, run_prism } = config;
+        let LensServiceConfig { config, run_prism, prism_adapter } = config;
         // Before the engine, so a missing API key fails fast.
-        let ingestor = if run_prism { Some(Arc::new(build_ingestor(config.data_dir()).await?)) } else { None };
+        let ingestor = match (run_prism, prism_adapter) {
+            (false, _) => None,
+            (true, Some(adapter)) => Some(Arc::new(build_ingestor_with(adapter, config.data_dir())?)),
+            (true, None) => Some(Arc::new(build_ingestor(config.data_dir()).await?)),
+        };
         let engine = Arc::new(QueryEngine::new(Arc::clone(&config))?);
 
         // A child: a failure of ours never cancels the host.
@@ -187,6 +223,10 @@ impl Lens {
             .map_err(|err| LensError::prism("startup", err))?;
         let compaction = compactor.as_ref().map(Compactor::handle);
         let compactor = compactor.map(|compactor| tokio::spawn(compactor.run(token.child_token())));
+        let mut state = AppState::new(Arc::clone(&engine));
+        if let Some(ingestor) = &ingestor {
+            state = state.with_prism(PrismView::new(ingestor, compaction.clone()));
+        }
         let prism = ingestor.map(|ingestor| {
             let stop = ingestor.shutdown_token();
             let task = tokio::spawn(async move { ingestor.run().await });
@@ -201,7 +241,7 @@ impl Lens {
             "LENS started"
         );
         Ok(Self {
-            state: AppState::new(Arc::clone(&engine)),
+            state,
             engine,
             guard: Some(token.clone().drop_guard()),
             token,
@@ -215,8 +255,8 @@ impl Lens {
         self.compaction.as_ref()
     }
 
-    /// The HTTP API (`POST /query`, `GET /health`). Every call builds a new
-    /// router over the same engine.
+    /// The HTTP API (`POST /query`, `GET /health`, `GET /metrics`). Every
+    /// call builds a new router over the same engine.
     pub fn router(&self) -> Router {
         api::router(self.state.clone())
     }

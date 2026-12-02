@@ -142,6 +142,17 @@ fn tables_as_map<S: Serializer>(tables: &[TableStatus], serializer: S) -> Result
 
 /// Handler for `GET /health`.
 pub async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    let health = check(&state).await;
+    if health.status != HealthStatus::Healthy {
+        tracing::warn!(status = ?health.status, error = health.error.as_deref(), "health check is not healthy");
+    }
+    Json(health)
+}
+
+/// The health check `GET /health` answers with, and `GET /metrics` derives
+/// `lens_health_status` from. Reads the catalog and the table directories;
+/// runs no query.
+pub async fn check(state: &AppState) -> HealthResponse {
     // Takes the catalog lock and walks every table directory: blocking work.
     let engine = state.engine.clone();
     let checked = tokio::task::spawn_blocking(move || (engine.table_status(), engine.catalog_metrics())).await;
@@ -152,10 +163,7 @@ pub async fn health_handler(State(state): State<AppState>) -> Json<HealthRespons
     };
 
     let status = compute_status(&tables, error.is_some(), &catalog);
-    if status != HealthStatus::Healthy {
-        tracing::warn!(?status, error = error.as_deref(), "health check is not healthy");
-    }
-    Json(HealthResponse {
+    HealthResponse {
         status,
         chain: state.config.chain().to_owned(),
         data_dir: state.config.data_dir().display().to_string(),
@@ -164,7 +172,20 @@ pub async fn health_handler(State(state): State<AppState>) -> Json<HealthRespons
         catalog: catalog.into(),
         engine: state.engine.metrics_snapshot().into(),
         uptime_secs: uptime_secs(state.start_time),
-    })
+    }
+}
+
+impl HealthStatus {
+    /// The `status` label value, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::Healthy, Self::Degraded, Self::Unhealthy];
 }
 
 /// The verdict for `tables`. See the [module docs](self).

@@ -10,6 +10,10 @@
 //!   rendered as `0`.
 //! - Free text (halt reason, last error) is never rendered. Every label value
 //!   comes from a fixed enum.
+//!
+//! The line helpers ([`header`], [`sample`], [`sample_millis_as_seconds`])
+//! are public so the services that serve PRISM's text next to their own
+//! (`lens`) write theirs the same way.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -33,12 +37,37 @@ pub fn render_prometheus(s: &MetricsSnapshot) -> String {
         ("prism_flushed_slot", "Highest slot durable on disk.", s.flushed_slot),
         ("prism_finalized_slot", "Finalized watermark slot.", s.finalized_slot),
         ("prism_lag_slots", "Tip slot minus processed slot.", s.lag_slots),
+        (
+            "prism_durability_lag_slots",
+            "Tip slot minus flushed slot: slots not yet durable.",
+            s.durability_lag_slots,
+        ),
+        ("prism_finality_lag_slots", "Tip slot minus finalized slot.", s.finality_lag_slots),
+        ("prism_buffered_slots", "Slots buffered in the writer, not flushed yet.", s.buffered_slots),
         ("prism_changelog_bytes", "Change log size on disk in bytes.", s.changelog_bytes),
         ("prism_changelog_segments", "Change log segment count.", s.changelog_segments),
     ] {
         if let Some(v) = value {
             header(o, name, "gauge", help);
             sample(o, name, &[], v);
+        }
+    }
+    for (name, help, value) in [
+        ("prism_tip_age_seconds", "Seconds since the tip slot last changed.", s.tip_age_ms),
+        (
+            "prism_last_processed_age_seconds",
+            "Seconds since the processed slot last changed.",
+            s.last_processed_age_ms,
+        ),
+        (
+            "prism_last_flush_age_seconds",
+            "Seconds since the flushed slot last changed.",
+            s.last_flush_age_ms,
+        ),
+    ] {
+        if let Some(ms) = value {
+            header(o, name, "gauge", help);
+            sample_millis_as_seconds(o, name, &[], ms);
         }
     }
 
@@ -122,7 +151,8 @@ pub fn render_prometheus(s: &MetricsSnapshot) -> String {
     out
 }
 
-fn header(o: &mut String, name: &str, kind: &str, help: &str) {
+/// `# HELP` and `# TYPE` lines for one family.
+pub fn header(o: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(o, "# HELP {name} {help}");
     let _ = writeln!(o, "# TYPE {name} {kind}");
 }
@@ -143,10 +173,19 @@ fn labels(o: &mut String, labels: &[(&str, &str)]) {
     o.push('}');
 }
 
-fn sample(o: &mut String, name: &str, l: &[(&str, &str)], value: u64) {
+/// One sample line. Label values are escaped.
+pub fn sample(o: &mut String, name: &str, l: &[(&str, &str)], value: u64) {
     o.push_str(name);
     labels(o, l);
     let _ = writeln!(o, " {value}");
+}
+
+/// One sample line of a duration held in milliseconds, rendered in exact
+/// decimal seconds.
+pub fn sample_millis_as_seconds(o: &mut String, name: &str, l: &[(&str, &str)], ms: u64) {
+    o.push_str(name);
+    labels(o, l);
+    let _ = writeln!(o, " {}", micros_as_seconds(ms.saturating_mul(1_000)));
 }
 
 fn labelled(o: &mut String, name: &str, help: &str, key: &str, values: &BTreeMap<&str, u64>) {

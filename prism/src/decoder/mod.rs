@@ -43,6 +43,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
+use crate::metrics::{DecodeOutcome, Metrics, ProgramClass};
 use crate::normalizer::NormalizedBlock;
 use crate::types::error::{PrismError, PrismResult};
 use crate::types::udm::{DeepAnaInstruction, DeepAnaTokenTransfer, to_json_string};
@@ -274,6 +275,8 @@ pub struct DecoderRegistry {
     /// they are asked in registration order.
     decoders: HashMap<String, Vec<Registered>>,
     metrics: Arc<RegistryMetrics>,
+    /// The pipeline's [`Metrics`], when attached.
+    sink: Option<Arc<Metrics>>,
 }
 
 /// A decoder and its counters, looked up once at registration so decoding
@@ -372,6 +375,19 @@ impl DecoderRegistry {
         &self.metrics
     }
 
+    /// Also count every decode attempt in `metrics`, by
+    /// [`ProgramClass`] and [`DecodeOutcome`], in the same three exclusive
+    /// buckets as the registry's own counters.
+    pub fn set_metrics(&mut self, metrics: Arc<Metrics>) {
+        self.sink = Some(metrics);
+    }
+
+    fn record(&self, instruction: &DeepAnaInstruction, outcome: DecodeOutcome) {
+        if let Some(sink) = &self.sink {
+            sink.instruction(ProgramClass::of(&instruction.program_id), outcome);
+        }
+    }
+
     /// Decodes one instruction with the first of its program's decoders
     /// that recognises it. `Ok(None)` when no decoder does.
     ///
@@ -386,21 +402,25 @@ impl DecoderRegistry {
         RegistryMetrics::bump(&metrics.total_decode_attempts);
         let Some(candidates) = self.decoders.get(&instruction.program_id) else {
             RegistryMetrics::bump(&metrics.no_decoder_found);
+            self.record(instruction, DecodeOutcome::NoDecoder);
             return Ok(None);
         };
         let data = instruction_data(instruction).inspect_err(|_| {
             RegistryMetrics::bump(&metrics.decode_errors);
+            self.record(instruction, DecodeOutcome::Error);
         })?;
         let Some(Registered { decoder, counters }) = candidates
             .iter()
             .find(|registered| registered.decoder.can_decode(&instruction.program_id, &data))
         else {
             RegistryMetrics::bump(&metrics.no_decoder_found);
+            self.record(instruction, DecodeOutcome::NoDecoder);
             return Ok(None);
         };
         match decoder.decode(instruction, account_keys) {
             Ok(result) => {
                 RegistryMetrics::bump(&metrics.successful_decodes);
+                self.record(instruction, DecodeOutcome::Decoded);
                 RegistryMetrics::bump(&counters.decoded);
                 if result.token_transfer.is_some() {
                     RegistryMetrics::bump(&metrics.token_transfers_produced);
@@ -410,6 +430,7 @@ impl DecoderRegistry {
             Err(err) => {
                 RegistryMetrics::bump(&metrics.decode_errors);
                 RegistryMetrics::bump(&counters.errors);
+                self.record(instruction, DecodeOutcome::Error);
                 Err(err)
             }
         }

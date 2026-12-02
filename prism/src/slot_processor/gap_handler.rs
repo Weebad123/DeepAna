@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 use crate::changelog::ChangeLog;
+use crate::metrics::{EventType, Metrics};
 use crate::types::error::PrismResult;
 use crate::types::event::{ChangeEvent, SkipReason};
 
@@ -87,6 +88,8 @@ pub struct GapHandler {
     changelog: Arc<dyn ChangeLog>,
     skip_log_path: PathBuf,
     metrics: Arc<GapHandlerMetrics>,
+    /// The pipeline's [`Metrics`], when attached.
+    sink: Option<Arc<Metrics>>,
 }
 
 impl GapHandler {
@@ -98,7 +101,16 @@ impl GapHandler {
             changelog,
             skip_log_path: skip_log_path.into(),
             metrics: Arc::new(GapHandlerMetrics::default()),
+            sink: None,
         }
+    }
+
+    /// Also count every recorded skip (by reason, and its `Skip` event) in
+    /// `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.sink = Some(metrics);
+        self
     }
 
     pub fn skip_log_path(&self) -> &Path {
@@ -127,6 +139,10 @@ impl GapHandler {
             );
         }
         self.metrics.record(reason);
+        if let Some(sink) = &self.sink {
+            sink.event_emitted(EventType::Skip);
+            sink.slot_skipped(reason);
+        }
         Ok(())
     }
 }

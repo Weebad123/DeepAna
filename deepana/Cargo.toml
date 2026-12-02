@@ -34,4 +34,6 @@ prism = { path = "../prism" }
 bs58.workspace = true
 tempfile.workspace = true
 http-body-util.workspace = true
+# The monitoring test runs PRISM in-process over a scripted chain.
+async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "test-util", "process"] }

@@ -30,11 +30,23 @@
 //! | `unhealthy` | LENS unreachable, or the store unreadable |
 //! | `degraded`  | LENS has no data yet; a detector failing, retrying or ahead of the data; the digester failing or ahead of the data; the last quality report `fail` |
 //! | `healthy`   | otherwise |
+//!
+//! # Probes and `GET /metrics`
+//!
+//! The two reads outside ORACLE's memory, LENS and the store, are its
+//! [`HealthProbes`] ([`probe`]); [`assemble`] builds the response from them
+//! and the in-memory state. `/health` and the background refresher keep
+//! their probes in [`AppState::health`](crate::AppState::health), and
+//! [`metrics`] assembles from those with the same function, so a scrape
+//! never queries LENS or the store (see `forge::metrics`).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use forge::metrics as prom;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -55,6 +67,25 @@ pub enum HealthStatus {
     Healthy,
     Degraded,
     Unhealthy,
+}
+
+impl HealthStatus {
+    /// The `status` label value, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// What a check reads outside ORACLE's memory. See the
+/// [module docs](self#probes-and-get-metrics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthProbes {
+    pub lens: LensSection,
+    pub store: StoreSection,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -177,10 +208,24 @@ async fn probe_store(state: &AppState) -> StoreSection {
     }
 }
 
-/// `GET /health`.
+/// `GET /health`: fresh probes, kept for `/metrics`.
 pub async fn health(State(state): State<Arc<AppState>>) -> Result<ApiJson<HealthResponse>, ApiError> {
-    let (lens, store) = tokio::join!(probe_lens(&state), probe_store(&state));
+    let probes = probe(&state).await;
+    let response = assemble(&state, &probes);
+    state.health.store(probes);
+    Ok(ApiJson(response))
+}
 
+/// Probe LENS and the store, concurrently, each within its timeout.
+pub async fn probe(state: &AppState) -> HealthProbes {
+    let (lens, store) = tokio::join!(probe_lens(state), probe_store(state));
+    HealthProbes { lens, store }
+}
+
+/// The response for `probes` and ORACLE's in-memory state as of now. Reads
+/// nothing outside ORACLE's memory.
+pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
+    let HealthProbes { lens, store } = probes.clone();
     let runner = state.detectors.status();
     let complete_max = runner.watermark.map(|w| w.complete_max);
     let items: Vec<DetectorItem> = runner
@@ -255,7 +300,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<ApiJson<Health
     };
     unhealthy.extend(degraded);
 
-    Ok(ApiJson(HealthResponse {
+    HealthResponse {
         status,
         reasons: unhealthy,
         uptime_secs: state.start_time.elapsed().as_secs(),
@@ -264,5 +309,121 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<ApiJson<Health
         digest,
         quality,
         store,
-    }))
+    }
+}
+
+/// Every [`DetectorState`] name, as a label value.
+pub const DETECTOR_STATES: [&str; 9] = [
+    "Pending", "Disabled", "Baselined", "UpToDate", "CatchingUp", "NotReady", "Retrying", "AheadOfData", "Failing",
+];
+/// Every [`DigestState`] name, as a label value.
+pub const DIGEST_STATES: [&str; 6] = ["Idle", "Building", "Waiting", "NotReady", "AheadOfData", "Failing"];
+/// Every [`Overall`] verdict, as a label value.
+pub const QUALITY_VERDICTS: [&str; 4] = ["pass", "warn", "incomplete", "fail"];
+
+const fn overall_name(overall: Overall) -> &'static str {
+    match overall {
+        Overall::Pass => "pass",
+        Overall::Warn => "warn",
+        Overall::Incomplete => "incomplete",
+        Overall::Fail => "fail",
+    }
+}
+
+/// `GET /metrics`: ORACLE's series, from the cached probes and the
+/// in-memory state. Never queries LENS or the store.
+pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    ([(header::CONTENT_TYPE, prom::CONTENT_TYPE)], render_metrics(&state)).into_response()
+}
+
+/// The Prometheus text of `GET /metrics`. Every series is prefixed
+/// `oracle_`. Before the first probe the health and probe families are left
+/// out; the in-memory ones are always there.
+pub fn render_metrics(state: &AppState) -> String {
+    let mut out = String::with_capacity(4 * 1024);
+    let o = &mut out;
+    let cached = state.health.get();
+    // Probes not taken yet: assemble the in-memory sections anyway, and leave
+    // out everything that depends on the probes.
+    let probes = cached.as_ref().map_or_else(
+        || HealthProbes {
+            lens: LensSection { reachable: false, max_slot: None, round_trip_ms: None },
+            store: StoreSection { available: false, schema_version: None, anomalies: None, digests: None },
+        },
+        |(probes, _)| probes.clone(),
+    );
+    let health = assemble(state, &probes);
+
+    if let Some((_, age)) = &cached {
+        prom::health_status(o, "oracle", health.status.as_str());
+        prom::gauge_millis_as_seconds(
+            o,
+            "oracle_health_check_age_seconds",
+            "Age of the probes the health status was assembled from.",
+            u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+        );
+        prom::gauge(o, "oracle_lens_reachable", "1 if LENS answered the probe in time.", u64::from(health.lens.reachable));
+        if let Some(slot) = health.lens.max_slot {
+            prom::gauge(o, "oracle_lens_max_slot", "Highest slot LENS serves, at the last probe.", slot);
+        }
+        if let Some(ms) = health.lens.round_trip_ms {
+            prom::gauge_millis_as_seconds(o, "oracle_lens_round_trip_seconds", "LENS probe round trip.", ms);
+        }
+        prom::gauge(o, "oracle_store_available", "1 if the store answered the probe.", u64::from(health.store.available));
+        if let Some(n) = health.store.anomalies {
+            prom::gauge(o, "oracle_store_anomalies", "Anomalies in the store.", n);
+        }
+        if let Some(n) = health.store.digests {
+            prom::gauge(o, "oracle_store_digests", "Digests in the store.", n);
+        }
+    }
+
+    let detectors = &health.detectors;
+    if let Some(slot) = detectors.watermark {
+        prom::gauge(o, "oracle_detector_watermark_slot", "Newest slot both tables covered at the last tick.", slot);
+    }
+    prom::gauge(o, "oracle_detector_lens_ok", "1 if the last detector tick read LENS without error.", u64::from(detectors.lens_ok));
+    // A family is only declared with at least one sample.
+    if !detectors.items.is_empty() {
+        let name = "oracle_detector_enabled";
+        prom::header(o, name, "gauge", "1 if the detector is enabled.");
+        for d in &detectors.items {
+            prom::sample(o, name, &[("detector", &d.id)], u64::from(d.enabled));
+        }
+        let name = "oracle_detector_state";
+        prom::header(o, name, "gauge", "1 for the detector's current state, 0 otherwise.");
+        for d in &detectors.items {
+            for s in DETECTOR_STATES {
+                prom::sample(o, name, &[("detector", &d.id), ("state", s)], u64::from(s == d.state));
+            }
+        }
+    }
+    let lagging: Vec<_> = detectors.items.iter().filter_map(|d| Some((d, d.lag_buckets?))).collect();
+    if !lagging.is_empty() {
+        let name = "oracle_detector_lag_buckets";
+        prom::header(o, name, "gauge", "Complete buckets the detector has not evaluated yet.");
+        for (d, lag) in lagging {
+            prom::sample(o, name, &[("detector", &d.id)], lag);
+        }
+    }
+    if !detectors.items.is_empty() {
+        let name = "oracle_detector_anomalies_total";
+        prom::header(o, name, "counter", "Anomalies the detector stored since the process started.");
+        for d in &detectors.items {
+            prom::sample(o, name, &[("detector", &d.id)], d.anomalies_total);
+        }
+    }
+
+    prom::one_hot(o, "oracle_digest_state", "1 for the digester's current state, 0 otherwise.", "state", &DIGEST_STATES, health.digest.state);
+    prom::counter(o, "oracle_digest_windows_built_total", "Digest windows built since the process started.", health.digest.windows_built);
+    prom::gauge(o, "oracle_digest_lag_windows", "Complete windows the digester has not built yet.", health.digest.lag_windows);
+
+    if let Some(overall) = health.quality.overall {
+        prom::one_hot(o, "oracle_quality_overall", "1 for the last quality report's verdict, 0 otherwise.", "verdict", &QUALITY_VERDICTS, overall_name(overall));
+    }
+    if let Some(secs) = health.quality.age_secs {
+        prom::gauge(o, "oracle_quality_report_age_seconds", "Age of the last quality report.", secs);
+    }
+    prom::gauge(o, "oracle_uptime_seconds", "Seconds since ORACLE started.", health.uptime_secs);
+    out
 }

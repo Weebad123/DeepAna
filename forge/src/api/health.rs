@@ -34,16 +34,28 @@
 //!
 //! `failed` deliveries do not count: they are terminal until an operator
 //! replays them, and would otherwise pin the status for good.
+//!
+//! # Probes and `GET /metrics`
+//!
+//! What a check reads outside FORGE's memory (LENS, the outbox, the
+//! registry) is its [`HealthProbes`], taken by [`probe`]; [`assemble`]
+//! turns them and the engine's in-memory status into the response. Both
+//! `/health` and the background refresher keep their probes in
+//! [`AppState::health`], and [`metrics_handler`] assembles from those, so a
+//! scrape never calls LENS or SQLite. See [`crate::metrics`].
 
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, blocking};
 use crate::alerts::{EngineStatus, FailingAlert};
 use crate::lens_client::{LensCallError, LensHealth, LensHealthStatus};
+use crate::metrics;
 use crate::registry::RegistryStats;
 use crate::webhook::OutboxDepth;
 
@@ -155,8 +167,40 @@ impl From<OutboxDepth> for OutboxSection {
     }
 }
 
-/// Handler for `GET /health`.
+impl HealthStatus {
+    /// The `status` label value, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// What a check reads outside FORGE's memory. See the
+/// [module docs](self#probes-and-get-metrics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthProbes {
+    /// LENS's `/health`, within [`LENS_HEALTH_TIMEOUT`].
+    pub lens: Result<LensHealth, LensCallError>,
+    pub outbox: Result<OutboxSection, String>,
+    pub registry: Result<RegistryStats, String>,
+}
+
+/// Handler for `GET /health`: fresh probes, kept for `/metrics`.
 pub async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    let probes = probe(&state).await;
+    let response = assemble(&state, &probes);
+    state.health.store(probes);
+    if response.status != HealthStatus::Healthy {
+        tracing::warn!(status = ?response.status, reasons = ?response.reasons, "health check is not healthy");
+    }
+    Json(response)
+}
+
+/// Read LENS, the outbox and the registry, concurrently.
+pub async fn probe(state: &AppState) -> HealthProbes {
     let lens = async {
         match tokio::time::timeout(LENS_HEALTH_TIMEOUT, state.lens.health()).await {
             Ok(answer) => answer,
@@ -174,15 +218,20 @@ pub async fn health_handler(State(state): State<AppState>) -> Json<HealthRespons
         blocking(move || registry.stats())
     };
     let (lens, outbox, registry) = tokio::join!(lens, outbox, registry);
-    let outbox = outbox.map(OutboxSection::from).map_err(|err| err.body.error);
-    let registry = registry.map_err(|err| err.body.error);
-    let engine = state.engine.status();
-
-    let (status, reasons) = compute_status(&lens, &engine, outbox.as_ref(), registry.as_ref());
-    if status != HealthStatus::Healthy {
-        tracing::warn!(?status, ?reasons, "health check is not healthy");
+    HealthProbes {
+        lens,
+        outbox: outbox.map(OutboxSection::from).map_err(|err| err.body.error),
+        registry: registry.map_err(|err| err.body.error),
     }
-    Json(HealthResponse {
+}
+
+/// The response for `probes` and the engine's status as of now. Reads
+/// nothing outside FORGE's memory.
+pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
+    let HealthProbes { lens, outbox, registry } = probes.clone();
+    let engine = state.engine.status();
+    let (status, reasons) = compute_status(&lens, &engine, outbox.as_ref(), registry.as_ref());
+    HealthResponse {
         status,
         reasons,
         uptime_secs: uptime_secs(state.start_time),
@@ -209,7 +258,81 @@ pub async fn health_handler(State(state): State<AppState>) -> Json<HealthRespons
             permanent_failures: engine.permanent_failures,
             failing_alerts: engine.failing_alerts.into_iter().map(FailingAlertView::from).collect(),
         },
-    })
+    }
+}
+
+/// Handler for `GET /metrics`: FORGE's series, from the cached probes and
+/// the engine's in-memory counters. Never calls LENS or SQLite.
+pub async fn metrics_handler(State(state): State<AppState>) -> Response {
+    ([(header::CONTENT_TYPE, metrics::CONTENT_TYPE)], render_metrics(&state)).into_response()
+}
+
+/// The Prometheus text of `GET /metrics`. Every series is prefixed
+/// `forge_`. Before the first probe the health families are left out.
+pub fn render_metrics(state: &AppState) -> String {
+    let mut out = String::with_capacity(4 * 1024);
+    let o = &mut out;
+    let engine = state.engine.status();
+
+    if let Some((probes, age)) = state.health.get() {
+        let health = assemble(state, &probes);
+        metrics::health_status(o, "forge", health.status.as_str());
+        metrics::gauge_millis_as_seconds(
+            o,
+            "forge_health_check_age_seconds",
+            "Age of the probes the health status was assembled from.",
+            u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+        );
+        metrics::gauge(o, "forge_lens_reachable", "1 if LENS answered its /health in time.", u64::from(health.lens.reachable));
+        if let Some(ms) = health.lens.round_trip_ms {
+            metrics::gauge_millis_as_seconds(o, "forge_lens_round_trip_seconds", "LENS /health round trip.", ms);
+        }
+        if let Some(outbox) = &health.outbox {
+            let name = "forge_outbox_deliveries";
+            metrics::header(o, name, "gauge", "Webhook deliveries in the outbox, by state.");
+            for (state, n) in
+                [("held", outbox.held), ("pending", outbox.pending), ("delivered", outbox.delivered), ("failed", outbox.failed)]
+            {
+                metrics::sample(o, name, &[("state", state)], n);
+            }
+            if let Some(secs) = outbox.oldest_pending_age_secs {
+                metrics::gauge(
+                    o,
+                    "forge_outbox_oldest_pending_age_seconds",
+                    "Age of the oldest pending delivery.",
+                    secs,
+                );
+            }
+        }
+        if let Some(registry) = &health.registry {
+            metrics::gauge(o, "forge_registry_alerts", "Alerts in the registry.", registry.alerts);
+            metrics::gauge(o, "forge_registry_saved_queries", "Saved queries in the registry.", registry.saved_queries);
+        }
+    }
+
+    metrics::gauge(
+        o,
+        "forge_changelog_bytes_behind",
+        "Change log bytes not read yet, at the engine's last poll.",
+        engine.changelog_bytes_behind,
+    );
+    if let Some(slot) = engine.target_slot {
+        metrics::gauge(o, "forge_target_slot", "The slot alerts are being brought up to.", slot);
+    }
+    if let Some(ms) = engine.last_gate_wait_ms {
+        metrics::gauge_millis_as_seconds(o, "forge_last_gate_wait_seconds", "How long the last gate waited.", ms);
+    }
+    metrics::counter(o, "forge_events_processed_total", "Change log events in committed batches.", engine.events_processed);
+    metrics::counter(o, "forge_evaluations_total", "LENS queries made for alerts.", engine.evaluations);
+    metrics::counter(o, "forge_matches_total", "Evaluations that returned rows.", engine.matches);
+    metrics::counter(o, "forge_no_matches_total", "Evaluations that returned none.", engine.no_matches);
+    let name = "forge_evaluation_failures_total";
+    metrics::header(o, name, "counter", "Failed ranges, by how they were reported.");
+    metrics::sample(o, name, &[("kind", "transient")], engine.transient_failures);
+    metrics::sample(o, name, &[("kind", "permanent")], engine.permanent_failures);
+    metrics::gauge(o, "forge_failing_alerts", "Alerts whose last attempt failed.", engine.failing_alerts.len() as u64);
+    metrics::gauge(o, "forge_uptime_seconds", "Seconds since FORGE's API state was built.", uptime_secs(state.start_time));
+    out
 }
 
 /// The verdict and its reasons. See the [module docs](self#status).

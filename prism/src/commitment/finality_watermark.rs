@@ -25,10 +25,12 @@
 //!   until the first finalized observation, no slot is reported finalized.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arrow::array::BooleanArray;
 use chrono::Utc;
+
+use crate::metrics::Metrics;
 
 /// The result of offering a new observation to the watermark.
 #[must_use]
@@ -80,12 +82,30 @@ pub struct FinalityWatermark {
     confirmed_blockhash: RwLock<String>,
     finalized_blockhash: RwLock<String>,
     last_updated: AtomicI64,
+    /// The pipeline's [`Metrics`], once attached.
+    metrics: OnceLock<Arc<Metrics>>,
 }
 
 impl FinalityWatermark {
     /// A watermark with nothing observed yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep `metrics`' finalized gauge at this watermark from now on, and let
+    /// the poller count its `Final` events there. The current value, if any,
+    /// is set right away. A later call is ignored.
+    pub fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        let finalized = self.finalized_slot();
+        if finalized != 0 {
+            metrics.set_finalized(finalized);
+        }
+        let _ = self.metrics.set(metrics);
+    }
+
+    /// The [`Metrics`] attached with [`Self::attach_metrics`].
+    pub fn metrics(&self) -> Option<&Arc<Metrics>> {
+        self.metrics.get()
     }
 
     /// Highest slot seen at confirmed commitment; `0` if none yet.
@@ -186,6 +206,9 @@ impl FinalityWatermark {
         let outcome = raise(&self.finalized_slot, &mut finalized_hash, slot, blockhash);
         if outcome.is_advanced() {
             self.touch();
+            if let Some(metrics) = self.metrics.get() {
+                metrics.set_finalized(slot);
+            }
         }
         outcome
     }

@@ -18,12 +18,14 @@
 //! handed over untouched for the chain's own normalizer to take apart.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use solana_transaction_status::EncodedConfirmedBlock;
 
+use crate::metrics::Metrics;
 use crate::types::error::PrismResult;
 
 pub mod config;
@@ -342,4 +344,13 @@ pub trait ChainAdapter: Send + Sync {
     /// A single, un-retried probe: `Ok` when the RPC is reachable and
     /// considers itself caught up with the chain.
     async fn health_check(&self) -> PrismResult<()>;
+
+    /// Also record every RPC attempt into `metrics` (requests, retries,
+    /// errors by class, latency, rate-limit waits), next to the adapter's own
+    /// counters. Called once by the [`Ingestor`](crate::ingestor::Ingestor)
+    /// that owns `metrics`; a later call is ignored. The default records
+    /// nothing, for adapters that make no RPC calls (test fakes).
+    fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        let _ = metrics;
+    }
 }

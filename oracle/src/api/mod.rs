@@ -20,6 +20,7 @@
 //! | `GET /digest/preview?window_start=`                | 200     | [`digest`]    |
 //! | `GET /digests?limit=`                              | 200     | [`digest`]    |
 //! | `GET /health`                                      | 200 always | [`health`] |
+//! | `GET /metrics` (Prometheus text, not JSON)         | 200 always | [`health`] |
 //!
 //! # Errors
 //!
@@ -669,6 +670,7 @@ pub fn finish(mut response: Response, request_id: &str) -> Response {
         }
         None => None,
     };
+    let rendered_now = error.is_some();
     if let Some(err) = error {
         match &err {
             ApiError::Internal(detail) => tracing::error!(request_id, error = %detail, "internal error"),
@@ -694,7 +696,11 @@ pub fn finish(mut response: Response, request_id: &str) -> Response {
         response = Response::from_parts(parts, Body::from(bytes));
     }
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // A handler that chose another type (`/metrics`: Prometheus text) keeps
+    // it, unless its response was replaced by an error body above.
+    if rendered_now || !headers.contains_key(header::CONTENT_TYPE) {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
@@ -725,7 +731,8 @@ async fn budget(State(limit): State<Duration>, req: Request, next: Next) -> Resp
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
     /// `/catalog`, `/templates`, `/suggest`, `/anomalies`, `/detectors`,
-    /// `PATCH /detectors/{id}`, `/digest`, `/digests`, `/health`.
+    /// `PATCH /detectors/{id}`, `/digest`, `/digests`, `/health`, `/metrics`
+    /// (which only reads cached probes and memory).
     pub cheap: Duration,
     /// `/query`, `/ask`, `/drill`, and `reset-progress` (which waits for a detector's
     /// turn in flight): [`SPEC_QUERIES`] LENS calls at the client timeout.
@@ -784,7 +791,8 @@ pub fn router_with(state: Arc<AppState>, budgets: Budgets) -> Router {
         .route("/detectors/{id}", patch(anomalies::set_enabled))
         .route("/digest", get(digest::latest))
         .route("/digests", get(digest::list))
-        .route("/health", get(health::health));
+        .route("/health", get(health::health))
+        .route("/metrics", get(health::metrics));
     let query = Router::new()
         .route("/query", post(query::run_query))
         .route("/ask", post(query::ask))

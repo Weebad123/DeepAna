@@ -15,6 +15,7 @@
 //! | `GET /alerts/{id}/deliveries?limit=&status=` | 200 | [`alerts::list_deliveries`]     | [`alerts`]  |
 //! | `POST /deliveries/{id}/replay`          | 202     | [`alerts::replay_delivery`]      | [`alerts`]  |
 //! | `GET /health`                           | 200     | [`health::health_handler`]       | [`health`]  |
+//! | `GET /metrics`                          | 200     | [`health::metrics_handler`]      | [`health`]  |
 //!
 //! # Errors
 //!
@@ -78,8 +79,8 @@ pub use alerts::{
     UpdateAlertRequest,
 };
 pub use health::{
-    ChangelogSection, EngineSection, FailingAlertView, HealthResponse, HealthStatus, LENS_HEALTH_TIMEOUT, LensSection,
-    OutboxSection, STALE_PENDING_SECS, compute_status,
+    ChangelogSection, EngineSection, FailingAlertView, HealthProbes, HealthResponse, HealthStatus, LENS_HEALTH_TIMEOUT,
+    LensSection, OutboxSection, STALE_PENDING_SECS, assemble, compute_status, probe, render_metrics,
 };
 pub use queries::{CreateQueryRequest, ParamRequest, QueryList, QueryResultEnvelope, QueryView};
 
@@ -106,6 +107,7 @@ use tracing::Level;
 use crate::alerts::EngineHandle;
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
 use crate::lens_client::{DEFAULT_REQUEST_TIMEOUT, LensApi, LensCallError};
+use crate::metrics::HealthCache;
 use crate::registry::{Registry, RegistryError};
 use crate::webhook::WebhookService;
 use crate::webhook::outbox::REDACTED;
@@ -145,6 +147,8 @@ pub struct AppState {
     pub config: Arc<ForgeConfig>,
     /// When the server started, for `uptime_secs`.
     pub start_time: Instant,
+    /// The last health probes, for `GET /metrics`.
+    pub health: Arc<HealthCache<HealthProbes>>,
 }
 
 impl AppState {
@@ -156,7 +160,7 @@ impl AppState {
         engine: EngineHandle,
         config: Arc<ForgeConfig>,
     ) -> Self {
-        Self { registry, lens, webhook, engine, config, start_time: Instant::now() }
+        Self { registry, lens, webhook, engine, config, start_time: Instant::now(), health: Arc::default() }
     }
 }
 
@@ -435,6 +439,7 @@ pub fn router(state: AppState) -> Router {
         .route("/alerts/{id}/deliveries", get(alerts::list_deliveries))
         .route("/deliveries/{id}/replay", post(alerts::replay_delivery))
         .route("/health", get(health::health_handler))
+        .route("/metrics", get(health::metrics_handler))
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

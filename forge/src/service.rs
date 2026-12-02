@@ -53,6 +53,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::api::{self, AppState};
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
+use crate::metrics;
 use crate::{AlertEngine, ChangelogReader, CheckpointStore, LensApi, LensClient, Registry, WebhookService};
 
 /// The alert engine's task name, in [`ForgeError::TaskFailed`].
@@ -119,7 +120,16 @@ impl Forge {
         }
 
         let state = AppState::new(registry, lens, webhook.clone(), handle, Arc::clone(&config));
-        let supervisor = tokio::spawn(supervise(engine_task, webhook, token.clone()));
+        // Best-effort: it only keeps `/metrics` fresh. Awaited on the way out,
+        // as it holds the state (and with it the registry lock).
+        let refresher = metrics::spawn_refresher(Arc::clone(&state.health), token.clone(), {
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                async move { api::probe(&state).await }
+            }
+        });
+        let supervisor = tokio::spawn(supervise(engine_task, webhook, refresher, token.clone()));
         tracing::info!(
             db_path = %config.db_path().display(),
             changelog_path = %config.changelog_path().display(),
@@ -167,6 +177,7 @@ impl Forge {
 async fn supervise(
     mut engine: JoinHandle<()>,
     webhook: Arc<WebhookService>,
+    refresher: JoinHandle<()>,
     token: CancellationToken,
 ) -> ForgeResult<()> {
     let mut failure = None;
@@ -186,6 +197,7 @@ async fn supervise(
     }
     token.cancel();
     webhook.shutdown().await;
+    let _ = refresher.await;
     if !engine_done {
         if let Err(err) = engine.await {
             let err = ForgeError::task_failed(ALERT_ENGINE_TASK, join_reason(err));

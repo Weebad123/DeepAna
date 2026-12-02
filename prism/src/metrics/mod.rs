@@ -26,6 +26,9 @@
 //! - **Unknown is not zero.** Slot gauges start unknown and stay `None` in the
 //!   snapshot (and absent from Prometheus) until first set; lag is derived at
 //!   snapshot time and is `None` unless both ends are known.
+//! - **A snapshot only reads.** Lags and ages are derived from the cached
+//!   gauges and the time each last changed; taking a snapshot (a scrape)
+//!   never calls the chain, the disk or a query engine.
 //! - **A snapshot is not an atomic cut.** Each value is read independently;
 //!   two related counters may be one increment apart.
 //! - **Expose, don't duplicate.** Components that already keep stats (the
@@ -39,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use solana_client::client_error::ClientErrorKind;
@@ -306,6 +309,8 @@ fn gauge(c: &AtomicU64) -> Option<u64> {
 /// PRISM's counters, gauges and histograms. Share it as `Arc<Metrics>`.
 #[derive(Debug)]
 pub struct Metrics {
+    /// Unix milliseconds now; [`unix_ms`] except under test.
+    clock: fn() -> u64,
     state: AtomicU8,
 
     rpc_requests: Counters<{ RpcMethod::COUNT }>,
@@ -330,6 +335,11 @@ pub struct Metrics {
     processed_slot: AtomicU64,
     flushed_slot: AtomicU64,
     finalized_slot: AtomicU64,
+    buffered_slots: AtomicU64,
+    /// Unix milliseconds at which the gauge above last changed value.
+    tip_changed_ms: AtomicU64,
+    processed_changed_ms: AtomicU64,
+    flushed_changed_ms: AtomicU64,
     changelog_bytes: AtomicU64,
     changelog_segments: AtomicU64,
 
@@ -339,7 +349,14 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new() -> Arc<Self> {
+        Self::with_clock(unix_ms)
+    }
+
+    /// Metrics whose ages are measured with `clock` (Unix milliseconds)
+    /// instead of the system clock, so a test can let minutes pass.
+    pub fn with_clock(clock: fn() -> u64) -> Arc<Self> {
         Arc::new(Self {
+            clock,
             state: AtomicU8::new(PipelineState::Starting as u8),
             rpc_requests: counters(),
             rpc_retries: counters(),
@@ -362,6 +379,10 @@ impl Metrics {
             processed_slot: AtomicU64::new(UNKNOWN),
             flushed_slot: AtomicU64::new(UNKNOWN),
             finalized_slot: AtomicU64::new(UNKNOWN),
+            buffered_slots: AtomicU64::new(UNKNOWN),
+            tip_changed_ms: AtomicU64::new(UNKNOWN),
+            processed_changed_ms: AtomicU64::new(UNKNOWN),
+            flushed_changed_ms: AtomicU64::new(UNKNOWN),
             changelog_bytes: AtomicU64::new(UNKNOWN),
             changelog_segments: AtomicU64::new(UNKNOWN),
             halt_reason: Mutex::new(None),
@@ -437,19 +458,35 @@ impl Metrics {
     // -- Gauges ------------------------------------------------------------
 
     /// Latest chain tip seen. `u64::MAX` is reserved for "unknown" and is
-    /// ignored.
+    /// ignored. [`MetricsSnapshot::tip_age_ms`] restarts when the value
+    /// changes, not when the same tip is seen again.
     pub fn set_tip(&self, slot: u64) {
-        set_gauge(&self.tip_slot, slot);
+        self.set_tracked(&self.tip_slot, &self.tip_changed_ms, slot);
     }
 
-    /// Highest slot processed (rows built, not necessarily flushed).
+    /// Highest slot processed (rows built, not necessarily flushed). Lowered
+    /// by a rewind.
     pub fn set_processed(&self, slot: u64) {
-        set_gauge(&self.processed_slot, slot);
+        self.set_tracked(&self.processed_slot, &self.processed_changed_ms, slot);
     }
 
-    /// Highest slot whose rows are durable on disk.
+    /// Highest slot whose rows are durable on disk (the cursor's flush
+    /// edge). Lowered by a rewind.
     pub fn set_flushed(&self, slot: u64) {
-        set_gauge(&self.flushed_slot, slot);
+        self.set_tracked(&self.flushed_slot, &self.flushed_changed_ms, slot);
+    }
+
+    /// [`set_gauge`], stamping `changed` with the clock when the value
+    /// actually changes.
+    fn set_tracked(&self, g: &AtomicU64, changed: &AtomicU64, v: u64) {
+        if v != UNKNOWN && g.swap(v, Ordering::Relaxed) != v {
+            changed.store((self.clock)(), Ordering::Relaxed);
+        }
+    }
+
+    /// Slots appended to the writer and not flushed yet.
+    pub fn set_buffered(&self, slots: u64) {
+        set_gauge(&self.buffered_slots, slots);
     }
 
     /// Finalized watermark.
@@ -496,12 +533,18 @@ impl Metrics {
 
     /// Copy everything into a serializable snapshot. Not an atomic cut.
     pub fn snapshot(&self, sources: &Sources) -> MetricsSnapshot {
+        self.snapshot_at(sources, (self.clock)())
+    }
+
+    /// [`Self::snapshot`] with ages measured at `now_ms` (Unix milliseconds)
+    /// instead of the current time.
+    pub fn snapshot_at(&self, sources: &Sources, now_ms: u64) -> MetricsSnapshot {
         let tip_slot = gauge(&self.tip_slot);
         let processed_slot = gauge(&self.processed_slot);
-        let lag_slots = match (tip_slot, processed_slot) {
-            (Some(tip), Some(done)) => Some(tip.saturating_sub(done)),
-            _ => None,
-        };
+        let flushed_slot = gauge(&self.flushed_slot);
+        let finalized_slot = gauge(&self.finalized_slot);
+        let behind_tip = |edge: Option<u64>| Some(tip_slot?.saturating_sub(edge?));
+        let age = |changed: &AtomicU64| gauge(changed).map(|at| now_ms.saturating_sub(at));
 
         let rpc = RpcMethod::ALL
             .iter()
@@ -561,9 +604,15 @@ impl Metrics {
             last_error: lock(&self.last_error).clone(),
             tip_slot,
             processed_slot,
-            flushed_slot: gauge(&self.flushed_slot),
-            finalized_slot: gauge(&self.finalized_slot),
-            lag_slots,
+            flushed_slot,
+            finalized_slot,
+            lag_slots: behind_tip(processed_slot),
+            durability_lag_slots: behind_tip(flushed_slot),
+            finality_lag_slots: behind_tip(finalized_slot),
+            buffered_slots: gauge(&self.buffered_slots),
+            tip_age_ms: age(&self.tip_changed_ms),
+            last_processed_age_ms: age(&self.processed_changed_ms),
+            last_flush_age_ms: age(&self.flushed_changed_ms),
             changelog_bytes: gauge(&self.changelog_bytes),
             changelog_segments: gauge(&self.changelog_segments),
             rpc,
@@ -590,6 +639,13 @@ fn set_gauge(g: &AtomicU64, v: u64) {
     if v != UNKNOWN {
         g.store(v, Ordering::Relaxed);
     }
+}
+
+/// Wall-clock Unix milliseconds. A clock before 1970 reads as 0.
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(UNKNOWN - 1))
 }
 
 /// Lock, recovering from poisoning: a panic elsewhere must not take the
@@ -690,8 +746,26 @@ pub struct MetricsSnapshot {
     pub processed_slot: Option<u64>,
     pub flushed_slot: Option<u64>,
     pub finalized_slot: Option<u64>,
-    /// `tip_slot - processed_slot`; `None` unless both are known.
+    /// `tip_slot - processed_slot`, saturating; `None` unless both are known.
+    /// Slots the chain is ahead of what PRISM has read.
     pub lag_slots: Option<u64>,
+    /// `tip_slot - flushed_slot`, saturating: slots the chain is ahead of
+    /// what is durable and queryable. At least `lag_slots` while the cursor
+    /// holds; the difference is what sits in the writer's buffer.
+    pub durability_lag_slots: Option<u64>,
+    /// `tip_slot - finalized_slot`, saturating: how far finality trails the
+    /// tip. About 32 on a healthy cluster; growing means the finality poller
+    /// (or the cluster) has stalled.
+    pub finality_lag_slots: Option<u64>,
+    /// Slots appended to the writer and not flushed yet.
+    pub buffered_slots: Option<u64>,
+    /// Milliseconds since `tip_slot` last changed.
+    pub tip_age_ms: Option<u64>,
+    /// Milliseconds since `processed_slot` last changed.
+    pub last_processed_age_ms: Option<u64>,
+    /// Milliseconds since `flushed_slot` last changed: since the last flush
+    /// that moved the flush edge.
+    pub last_flush_age_ms: Option<u64>,
     pub changelog_bytes: Option<u64>,
     pub changelog_segments: Option<u64>,
 
@@ -743,6 +817,68 @@ mod tests {
         assert_eq!(m.snapshot(&Sources::default()).lag_slots, Some(100));
         m.set_processed(150);
         assert_eq!(m.snapshot(&Sources::default()).lag_slots, Some(0));
+    }
+
+    #[test]
+    fn every_lag_is_measured_from_the_same_tip_and_needs_both_ends() {
+        let m = Metrics::new();
+        m.set_flushed(80);
+        m.set_finalized(60);
+        let s = m.snapshot(&Sources::default());
+        assert_eq!((s.lag_slots, s.durability_lag_slots, s.finality_lag_slots), (None, None, None));
+        m.set_tip(100);
+        m.set_processed(95);
+        let s = m.snapshot(&Sources::default());
+        assert_eq!((s.lag_slots, s.durability_lag_slots, s.finality_lag_slots), (Some(5), Some(20), Some(40)));
+        // A tip behind every edge (a stale read) saturates, never wraps.
+        m.set_tip(10);
+        let s = m.snapshot(&Sources::default());
+        assert_eq!((s.lag_slots, s.durability_lag_slots, s.finality_lag_slots), (Some(0), Some(0), Some(0)));
+        assert_eq!(s.buffered_slots, None);
+        m.set_buffered(0);
+        assert_eq!(m.snapshot(&Sources::default()).buffered_slots, Some(0));
+    }
+
+    #[test]
+    fn ages_restart_only_when_the_value_changes() {
+        static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+        fn clock() -> u64 {
+            NOW.load(Ordering::Relaxed)
+        }
+        let advance = |ms: u64| NOW.fetch_add(ms, Ordering::Relaxed);
+        let m = Metrics::with_clock(clock);
+        let ages = |m: &Metrics| {
+            let s = m.snapshot(&Sources::default());
+            (s.tip_age_ms, s.last_processed_age_ms, s.last_flush_age_ms)
+        };
+        assert_eq!(ages(&m), (None, None, None));
+        m.set_tip(10);
+        m.set_processed(9);
+        m.set_flushed(8);
+        advance(1_500);
+        assert_eq!(ages(&m), (Some(1_500), Some(1_500), Some(1_500)));
+        // The same values again: still as old.
+        m.set_tip(10);
+        m.set_processed(9);
+        m.set_flushed(8);
+        advance(500);
+        assert_eq!(ages(&m), (Some(2_000), Some(2_000), Some(2_000)));
+        // Only the tip moves: only its age restarts.
+        m.set_tip(11);
+        advance(250);
+        assert_eq!(ages(&m), (Some(250), Some(2_250), Some(2_250)));
+        // A rewind lowers an edge: that is a change too.
+        m.set_flushed(5);
+        assert_eq!(ages(&m).2, Some(0));
+        // The unknown sentinel is not a change.
+        advance(100);
+        m.set_tip(u64::MAX);
+        assert_eq!(ages(&m).0, Some(350));
+        // A clock that goes backwards reads as age 0, never wraps.
+        NOW.store(0, Ordering::Relaxed);
+        assert_eq!(ages(&m), (Some(0), Some(0), Some(0)));
+        let s = m.snapshot_at(&Sources::default(), 1_002_350 + 60_000);
+        assert_eq!(s.tip_age_ms, Some(60_350));
     }
 
     #[test]

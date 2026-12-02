@@ -267,6 +267,7 @@ fn rig_full(budgets: Option<Budgets>, interpreter: Option<Interpreter>) -> Rig {
         config,
         shutdown,
         start_time: Instant::now(),
+        health: Arc::default(),
     });
     let app = match budgets {
         Some(b) => router_with(Arc::clone(&state), b),
@@ -1367,4 +1368,126 @@ async fn failure_and_success_over_a_real_tcp_socket() {
     assert!(head.contains(&format!("x-request-id: {}", e.request_id)), "{head}");
 
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// GET /metrics
+// ---------------------------------------------------------------------------
+
+/// A strict 0.0.4 parse: HELP then TYPE once per family, contiguous
+/// families, counters end in `_total`, every name `oracle_`, no repeated
+/// series. `series -> value`.
+fn parse_metrics(text: &str) -> std::collections::BTreeMap<String, f64> {
+    assert!(text.ends_with('\n'));
+    let mut families: Vec<String> = Vec::new();
+    let mut series = std::collections::BTreeMap::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split(' ').next().unwrap().to_owned();
+            let (ty_name, kind) =
+                lines.next().unwrap().strip_prefix("# TYPE ").unwrap().split_once(' ').unwrap();
+            assert_eq!(ty_name, name);
+            assert!(matches!(kind, "counter" | "gauge"));
+            assert_eq!(kind == "counter", name.ends_with("_total"), "{name}");
+            assert!(name.starts_with("oracle_"), "{name}");
+            assert!(!families.contains(&name), "{name} twice");
+            families.push(name);
+            continue;
+        }
+        let (key, value) = line.rsplit_once(' ').unwrap();
+        assert_eq!(Some(&key.split('{').next().unwrap().to_owned()), families.last(), "{line}");
+        assert!(series.insert(key.to_owned(), value.parse::<f64>().unwrap()).is_none(), "{key} twice");
+    }
+    series
+}
+
+async fn scrape(app: &Router) -> std::collections::BTreeMap<String, f64> {
+    let reply = get(app, "/metrics").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("content-type"), Some(forge::metrics::CONTENT_TYPE), "not JSON: Prometheus text");
+    assert!(reply.header("x-request-id").is_some(), "the request-id layer still runs");
+    assert_eq!(reply.header("cache-control"), Some("no-store"));
+    parse_metrics(std::str::from_utf8(&reply.body).unwrap())
+}
+
+fn oracle_verdict(series: &std::collections::BTreeMap<String, f64>) -> Option<&'static str> {
+    let on: Vec<_> = ["healthy", "degraded", "unhealthy"]
+        .into_iter()
+        .filter(|s| series.get(&format!("oracle_health_status{{status=\"{s}\"}}")) == Some(&1.0))
+        .collect();
+    assert!(on.len() <= 1, "{on:?}");
+    on.first().copied()
+}
+
+#[tokio::test]
+async fn metrics_before_any_probe_serve_memory_only_and_query_nothing() {
+    let r = rig();
+    let series = scrape(&r.app).await;
+    assert_eq!(oracle_verdict(&series), None, "no probe yet: unknown, not healthy");
+    assert!(!series.contains_key("oracle_lens_reachable"));
+    assert!(series.contains_key("oracle_uptime_seconds"));
+    assert!(series.contains_key("oracle_digest_windows_built_total"));
+    assert!(r.lens.log().is_empty(), "a scrape queried LENS: {:?}", r.lens.log());
+}
+
+#[tokio::test]
+async fn metrics_health_status_is_the_verdict_health_gives() {
+    let r = rig();
+    for (fault, expected, reachable) in [
+        (Fault::None, "healthy", 1.0),
+        (Fault::MissingTable, "degraded", 1.0),
+        (Fault::Unreachable, "unhealthy", 0.0),
+        (Fault::Timeout, "unhealthy", 0.0),
+        (Fault::None, "healthy", 1.0),
+    ] {
+        r.lens.fault(fault);
+        let health = get(&r.app, "/health").await.ok();
+        assert_eq!(health["status"], expected, "{fault:?}: {health}");
+        let queried = r.lens.log().len();
+        for _ in 0..5 {
+            let series = scrape(&r.app).await;
+            assert_eq!(oracle_verdict(&series), Some(expected), "{fault:?}: /metrics disagrees with /health");
+            assert_eq!(series["oracle_lens_reachable"], reachable, "{fault:?}");
+            assert_eq!(
+                series.get("oracle_lens_max_slot").copied(),
+                health["lens"]["max_slot"].as_u64().map(|s| s as f64),
+                "{fault:?}"
+            );
+            assert_eq!(series["oracle_store_available"], 1.0);
+            assert!(series["oracle_health_check_age_seconds"] < 5.0);
+        }
+        assert_eq!(r.lens.log().len(), queried, "{fault:?}: a scrape queried LENS");
+    }
+}
+
+/// `/metrics` is in the cheap group, and since it awaits nothing it answers
+/// even when LENS hangs and the probe would blow the budget.
+#[tokio::test]
+async fn metrics_answers_within_budget_while_lens_hangs() {
+    let r = rig_with(Some(Budgets::uniform(Duration::from_millis(200))));
+    let _ = get(&r.app, "/health").await.ok();
+    r.lens.fault(Fault::Hang);
+    get(&r.app, "/health").await.expect_error(504, "Timeout", None);
+    let started = Instant::now();
+    let series = scrape(&r.app).await;
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(oracle_verdict(&series), Some("healthy"), "the last probe's verdict, with its age");
+}
+
+#[tokio::test]
+async fn metrics_detector_series_are_the_runners_own() {
+    let r = rig();
+    let status = r.state.detectors.status();
+    let series = scrape(&r.app).await;
+    for d in &status.detectors {
+        let id = &d.id;
+        assert_eq!(series[&format!("oracle_detector_enabled{{detector=\"{id}\"}}")], f64::from(u8::from(d.enabled)));
+        assert_eq!(series[&format!("oracle_detector_anomalies_total{{detector=\"{id}\"}}")], d.anomalies_inserted as f64);
+        let states: f64 = oracle::api::health::DETECTOR_STATES
+            .iter()
+            .map(|s| series[&format!("oracle_detector_state{{detector=\"{id}\",state=\"{s}\"}}")])
+            .sum();
+        assert_eq!(states, 1.0, "{id}: exactly one state");
+    }
 }

@@ -45,6 +45,7 @@ use tracing::{debug, info, warn};
 
 use super::partition::{PARQUET_EXTENSION, PartitionKey, TOKEN_METADATA_DIR, TableKind};
 use super::{FlushResult, Storage};
+use crate::metrics::Metrics;
 use crate::types::error::{PrismError, PrismResult};
 use crate::types::udm::{
     DeepAnaInstruction, DeepAnaSlot, DeepAnaTokenTransfer, DeepAnaTransaction, UdmRow,
@@ -148,6 +149,7 @@ impl WriterMetrics {
 /// One file a flush put on disk.
 #[derive(Debug)]
 struct WrittenFile {
+    table: TableKind,
     path: PathBuf,
     bytes: u64,
 }
@@ -166,6 +168,8 @@ pub struct ParquetWriter {
     last_buffered_slot: Option<u64>,
     last_flushed_slot: Option<u64>,
     metrics: Arc<WriterMetrics>,
+    /// The pipeline's [`Metrics`], when attached.
+    sink: Option<Arc<Metrics>>,
 }
 
 impl ParquetWriter {
@@ -182,7 +186,14 @@ impl ParquetWriter {
             last_buffered_slot: None,
             last_flushed_slot: None,
             metrics: Arc::default(),
+            sink: None,
         }
+    }
+
+    /// Also count every flush (outcome and duration) and, per table, the
+    /// rows, bytes and files it wrote, in `metrics`.
+    pub fn set_metrics(&mut self, metrics: Arc<Metrics>) {
+        self.sink = Some(metrics);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -307,6 +318,9 @@ impl Storage for ParquetWriter {
         let started = Instant::now();
         let written = self.write_tables(&keys).inspect_err(|err| {
             self.metrics.record_error();
+            if let Some(sink) = &self.sink {
+                sink.flush_done(false, started.elapsed());
+            }
             warn!(error = %err, "flush failed; rows stay buffered for the next attempt");
         })?;
 
@@ -324,6 +338,17 @@ impl Storage for ParquetWriter {
         };
         let bytes = written.iter().map(|f| f.bytes).sum();
         self.metrics.record_flush(result.total_rows(), bytes, duration_ms);
+        if let Some(sink) = &self.sink {
+            let rows = self.buffered_row_counts();
+            for file in &written {
+                let table = file.table;
+                let index = TableKind::ALL.iter().position(|&t| t == table).unwrap_or_default();
+                sink.rows_written(table, rows[index] as u64);
+                sink.bytes_written(table, file.bytes);
+                sink.files_written(table, 1);
+            }
+            sink.flush_done(true, started.elapsed());
+        }
         self.clear_buffers();
         self.last_flushed_slot = Some(self.last_flushed_slot.map_or(to_slot, |l| l.max(to_slot)));
         info!(
@@ -417,7 +442,7 @@ fn write_batch(key: &PartitionKey, batch: &RecordBatch) -> PrismResult<WrittenFi
         Ok(fs::metadata(&path)?.len())
     });
     match result {
-        Ok(bytes) => Ok(WrittenFile { path, bytes }),
+        Ok(bytes) => Ok(WrittenFile { table: key.table(), path, bytes }),
         Err(err) => {
             let _ = fs::remove_file(&temp);
             Err(storage_error(key, err))

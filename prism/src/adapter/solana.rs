@@ -39,8 +39,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use backoff::backoff::Backoff;
@@ -70,6 +70,7 @@ use super::{
     AccountData, AdapterMetrics, BlockHeader, ChainAdapter, ChainBlock, ChainBlockData, ChainFamily,
     ChainTip, CommitmentLevel,
 };
+use crate::metrics::{ErrorClass, Metrics, RpcMethod};
 use crate::types::error::{PrismError, PrismResult};
 
 /// The token-bucket limiter every request waits on.
@@ -116,6 +117,8 @@ pub struct SolanaAdapter {
     client: Arc<RpcClient>,
     rate_limiter: Arc<RateLimiter>,
     metrics: Arc<AdapterMetrics>,
+    /// The pipeline's [`Metrics`], once attached.
+    sink: OnceLock<Arc<Metrics>>,
 }
 
 /// One failed attempt: the error to report and whether trying again could
@@ -166,6 +169,7 @@ impl SolanaAdapter {
             client,
             rate_limiter: Arc::new(RateLimiter::direct(quota)),
             metrics: Arc::new(AdapterMetrics::default()),
+            sink: OnceLock::new(),
         })
     }
 
@@ -220,6 +224,9 @@ impl SolanaAdapter {
             );
             tokio::time::sleep(delay).await;
             self.metrics.record_retry();
+            if let Some(sink) = self.sink.get() {
+                sink.rpc_retry(RpcMethod::from_name(method));
+            }
         }
     }
 
@@ -230,12 +237,31 @@ impl SolanaAdapter {
         slot: Option<u64>,
         call: impl Future<Output = ClientResult<T>>,
     ) -> Result<T, Failure> {
+        let sink = self.sink.get();
+        let label = RpcMethod::from_name(method);
+        let waiting = Instant::now();
         self.rate_limiter.until_ready().await;
         self.metrics.record_request();
-        let failure = match call.await {
+        if let Some(sink) = sink {
+            sink.rpc_rate_limit_wait(waiting.elapsed());
+            sink.rpc_request(label);
+        }
+        let started = Instant::now();
+        let result = call.await;
+        if let Some(sink) = sink {
+            sink.rpc_latency(label, started.elapsed());
+        }
+        let failure = match result {
             Ok(value) => return Ok(value),
             Err(err) => classify(method, slot, err),
         };
+        // Same rule as the adapter's own counters: a skipped slot is an
+        // answer, not an error.
+        if let Some(sink) = sink
+            && !matches!(failure.error, PrismError::SlotSkipped { .. })
+        {
+            sink.rpc_error(label, ErrorClass::of(&failure.error));
+        }
         match &failure.error {
             PrismError::SlotSkipped { .. } => self.metrics.record_slot_skipped(),
             PrismError::RateLimitError { .. } => {
@@ -419,6 +445,10 @@ impl ChainAdapter for SolanaAdapter {
             }
         }
         Ok(accounts)
+    }
+
+    fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        let _ = self.sink.set(metrics);
     }
 
     async fn health_check(&self) -> PrismResult<()> {

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod lens_client;
+pub mod metrics;
 mod alerts;
 mod registry;
 mod changelog_reader;

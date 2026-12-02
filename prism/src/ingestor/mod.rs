@@ -69,11 +69,26 @@
 //! Slots already below the finalized watermark are fetched at `finalized`,
 //! whatever [`IngestorConfig::commitment`] says: a slot that is re-ingested
 //! after a correction can then never be read from the abandoned fork again.
+//!
+//! # Metrics
+//!
+//! Every ingestor has one [`Metrics`] ([`Ingestor::metrics`]), attached in
+//! [`Ingestor::new`] to the components that already keep counters, which
+//! record into it at the same points: the adapter (RPC attempts, through
+//! [`ChainAdapter::attach_metrics`]), the gap handler (skips, `Skip`
+//! events), the decoder registry (instructions), the Parquet writer (rows,
+//! bytes, files, flushes) and the commitment tracker's watermark (finalized
+//! slot, `Final` events). The ingestor itself sets the tip (process), the
+//! processed, flushed and buffered gauges (writer and rewinds), counts `New`
+//! and `Correction` events and keeps the pipeline state. The components'
+//! own counters stay as they are. [`Ingestor::sources`] hands the stats of
+//! the resolver, the metadata enricher and the reconciler (once
+//! [attached](Ingestor::attach_reconcile)) to [`Metrics::snapshot`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -92,6 +107,7 @@ use crate::changelog::ChangeLog;
 use crate::commitment::CommitmentTracker;
 use crate::decoder::DecoderRegistry;
 use crate::metadata::MetadataHandle;
+use crate::metrics::{EventType, Metrics, Sources};
 use crate::normalizer::{NormalizedBlock, Normalizer};
 use crate::compaction::CompactionContext;
 use crate::reconcile::{InFlight, ReconcileContext, ReconcileHandle, Reconciler, Rewind};
@@ -306,6 +322,10 @@ pub struct Ingestor {
     rewind_rx: AsyncMutex<mpsc::Receiver<RewindRequest>>,
     /// Told about the mints of every flushed transfer, when set.
     metadata: Option<MetadataHandle>,
+    /// What every component records into; see the [module docs](self#metrics).
+    metrics: Arc<Metrics>,
+    /// The reconciler acting on this pipeline, once attached.
+    reconcile: OnceLock<ReconcileHandle>,
 }
 
 impl std::fmt::Debug for Ingestor {
@@ -332,29 +352,38 @@ impl Ingestor {
     ) -> PrismResult<Self> {
         config.validate()?;
         let cursor = IngestorCursor::load_or_init(&config.cursor_path)?;
+        let metrics = Metrics::new();
+        adapter.attach_metrics(Arc::clone(&metrics));
+        commitment_tracker.watermark().attach_metrics(Arc::clone(&metrics));
         let processor = SlotProcessor::new(
             SlotFetcher::new(Arc::clone(&adapter), config.fetcher)?,
-            GapHandler::new(Arc::clone(&changelog), &config.skip_log_path),
+            GapHandler::new(Arc::clone(&changelog), &config.skip_log_path).with_metrics(Arc::clone(&metrics)),
             Normalizer::new(),
         );
         let resolver = AccountResolver::new(Arc::clone(&adapter));
         let resolver_metrics = Arc::clone(resolver.metrics());
+        let mut decoders = DecoderRegistry::with_defaults();
+        decoders.set_metrics(Arc::clone(&metrics));
+        let mut writer = ParquetWriter::new(&config.data_dir);
+        writer.set_metrics(Arc::clone(&metrics));
         let (rewind_tx, rewind_rx) = mpsc::channel(1);
         Ok(Self {
             adapter,
             commitment_tracker,
             changelog,
             processor: Arc::new(processor),
-            decoders: Arc::new(DecoderRegistry::with_defaults()),
+            decoders: Arc::new(decoders),
             resolver: Arc::new(AsyncMutex::new(resolver)),
             resolver_metrics,
-            writer: Arc::new(Mutex::new(ParquetWriter::new(&config.data_dir))),
+            writer: Arc::new(Mutex::new(writer)),
             cursor,
             config,
             shutdown: CancellationToken::new(),
             rewind_tx,
             rewind_rx: AsyncMutex::new(rewind_rx),
             metadata: None,
+            metrics,
+            reconcile: OnceLock::new(),
         })
     }
 
@@ -379,9 +408,35 @@ impl Ingestor {
     /// used as given; call [`DecoderRegistry::register_defaults`] on it to
     /// keep the built-in decoders for the programs it does not cover.
     #[must_use]
-    pub fn with_decoders(mut self, registry: DecoderRegistry) -> Self {
+    pub fn with_decoders(mut self, mut registry: DecoderRegistry) -> Self {
+        registry.set_metrics(Arc::clone(&self.metrics));
         self.decoders = Arc::new(registry);
         self
+    }
+
+    /// The pipeline's [`Metrics`]; see the [module docs](self#metrics).
+    /// Snapshot it with [`Self::sources`].
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+
+    /// The stats of the components of this pipeline that keep their own: the
+    /// account resolver always, the metadata enricher and the reconciler
+    /// when attached. Compaction is not the ingestor's; a host that runs a
+    /// compactor fills [`Sources::compaction`] in.
+    pub fn sources(&self) -> Sources {
+        Sources {
+            resolver: Some(self.resolver_metrics.snapshot()),
+            reconcile: self.reconcile.get().map(ReconcileHandle::stats),
+            metadata: self.metadata.as_ref().map(MetadataHandle::stats),
+            compaction: None,
+        }
+    }
+
+    /// Report `reconcile`'s stats through [`Self::sources`]. A later call is
+    /// ignored.
+    pub fn attach_reconcile(&self, reconcile: ReconcileHandle) {
+        let _ = self.reconcile.set(reconcile);
     }
 
     pub fn config(&self) -> &IngestorConfig {
@@ -496,6 +551,32 @@ impl Ingestor {
             .rewind_rx
             .try_lock()
             .map_err(|_| PrismError::config("ingestor", "is already running"))?;
+        self.metrics.set_running();
+        self.publish_edges();
+        let result = self.run_locked(&mut rewinds).await;
+        match &result {
+            Ok(_) => self.metrics.set_halted("stopped"),
+            Err(err) => {
+                self.metrics.set_last_error(&err.to_string());
+                self.metrics.set_halted(&err.to_string());
+            }
+        }
+        result
+    }
+
+    /// The cursor's edges and the writer's buffer, as gauges. Run whenever
+    /// they may have moved other than slot by slot (start, rewind).
+    fn publish_edges(&self) {
+        let cursor = self.cursor.state();
+        if !cursor.is_fresh() {
+            self.metrics.set_processed(cursor.last_processed_slot);
+            self.metrics.set_flushed(cursor.last_flush_slot);
+        }
+        self.metrics.set_buffered(self.buffered_slot_count());
+    }
+
+    /// [`Self::run`], holding the rewind receiver.
+    async fn run_locked(&self, rewinds: &mut mpsc::Receiver<RewindRequest>) -> PrismResult<IngestorReport> {
         if let Some(from_slot) = Reconciler::recover(&self.config.data_dir, &self.cursor, self.changelog.as_ref())? {
             info!(from_slot, "finished an interrupted reconcile rewind");
         }
@@ -516,7 +597,7 @@ impl Ingestor {
                 data_dir = %self.config.data_dir.display(),
                 "ingestor starting"
             );
-            let (epoch, request) = self.run_epoch(first, &mut rewinds).await?;
+            let (epoch, request) = self.run_epoch(first, rewinds).await?;
             totals.add(&epoch);
             let Some(request) = request else { break };
             let RewindRequest { from_slot, announce, reply } = request;
@@ -575,6 +656,7 @@ impl Ingestor {
             Arc::clone(&self.decoders),
             Arc::clone(&self.resolver),
             Arc::clone(&self.commitment_tracker),
+            Arc::clone(&self.metrics),
             self.config.clone(),
             first,
             tx,
@@ -592,6 +674,7 @@ impl Ingestor {
             high_water: None,
             consecutive_failures: 0,
             totals: WriterTotals::default(),
+            metrics: Arc::clone(&self.metrics),
         };
         let writer = spawn_task(
             &self.shutdown,
@@ -661,12 +744,15 @@ impl Ingestor {
     /// next [`Self::run`] rolls back from the lowered resume point anyway.
     fn apply_rewind(&self, from_slot: u64, announce: Option<ChangeEvent>) -> PrismResult<()> {
         if let Some(event) = announce {
+            let kind = EventType::of(&event);
             self.changelog.emit(event)?;
+            self.metrics.event_emitted(kind);
             self.changelog.flush()?;
         }
         let point = from_slot.min(self.cursor.state().last_flush_slot + 1);
         self.cursor.rewind(point)?;
         lock(&self.writer).rollback(point)?;
+        self.publish_edges();
         info!(from_slot = point, "rewound; ingesting again from there");
         Ok(())
     }
@@ -735,6 +821,7 @@ async fn process_task(
     decoders: Arc<DecoderRegistry>,
     resolver: Arc<AsyncMutex<AccountResolver>>,
     tracker: Arc<CommitmentTracker>,
+    metrics: Arc<Metrics>,
     config: IngestorConfig,
     mut next: u64,
     tx: mpsc::Sender<ProcessedSlot>,
@@ -752,6 +839,7 @@ async fn process_task(
             Ok(tip) => tip.slot_or_height,
             Err(err) if err.is_retryable() => {
                 warn!(error = %err, "tip unavailable; retrying");
+                metrics.set_last_error(&err.to_string());
                 if !pause(&shutdown, config.tip_poll_interval).await {
                     return Ok(());
                 }
@@ -759,6 +847,7 @@ async fn process_task(
             }
             Err(err) => return Err(err),
         };
+        metrics.set_tip(tip);
         let upto = config.end_slot.map_or(tip, |end| end.min(tip));
         while next <= upto {
             // A finalized slot is read at `finalized`, so a re-ingest never
@@ -899,6 +988,7 @@ struct WriterTask {
     high_water: Option<u64>,
     consecutive_failures: u32,
     totals: WriterTotals,
+    metrics: Arc<Metrics>,
 }
 
 impl WriterTask {
@@ -951,7 +1041,9 @@ impl WriterTask {
         if processed.was_skipped {
             // The slot processor's gap handler has already published the
             // `Skip` event and written the skip log.
-            self.cursor.record_skipped(slot);
+            if self.cursor.record_skipped(slot) {
+                self.metrics.set_processed(slot);
+            }
             self.totals.slots_skipped += 1;
             return Ok(false);
         }
@@ -981,7 +1073,11 @@ impl WriterTask {
                 }
             }
         }
-        self.cursor.record_processed(slot, &udm_slot.blockhash);
+        if self.cursor.record_processed(slot, &udm_slot.blockhash) {
+            self.metrics.set_processed(slot);
+        }
+        self.metrics.slot_processed();
+        self.metrics.set_buffered(buffered);
         self.totals.slots_processed += 1;
         self.totals.transactions_processed += processed.udm_transactions.len() as u64;
         self.pending.push(udm_slot);
@@ -1005,6 +1101,7 @@ impl WriterTask {
             Ok(result) => result,
             Err(err) => {
                 self.consecutive_failures += 1;
+                self.metrics.set_last_error(&err.to_string());
                 if last || self.consecutive_failures >= self.max_flush_failures {
                     return Err(err);
                 }
@@ -1021,12 +1118,15 @@ impl WriterTask {
         for slot in &self.pending {
             let event = ChangeEvent::new_from_slot(slot, result.parquet_paths.clone());
             self.changelog.emit(event)?;
+            self.metrics.event_emitted(EventType::New);
         }
         // Durable before the cursor moves past them, and with them every
         // `Skip` the gap handler emitted for the slots below the edge.
         self.changelog.flush()?;
         self.pending.clear();
-        self.cursor.record_flush(high_water)?;
+        let flushed = self.cursor.record_flush(high_water)?;
+        self.metrics.set_flushed(flushed);
+        self.metrics.set_buffered(lock(&self.writer).buffered_slot_count());
         // Only now are the transfers on disk and announced. `hint` never
         // waits: a full queue drops the hint, never this task's time.
         if let Some(metadata) = &self.metadata {

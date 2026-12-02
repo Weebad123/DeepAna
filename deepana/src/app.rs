@@ -14,6 +14,7 @@
 //!     /api/forge/...        FORGE's router
 //!     /api/oracle/...       ORACLE's router
 //!     /api/stream           SSE
+//!     /metrics              Prometheus text: every service's, then DeepAna's
 //!     /api/commons/report   last COMMONS verify report
 //!     /api/commons/verify   POST: run verify now
 //!     /api/demo/alert       POST: create FORGE's demo alert
@@ -33,6 +34,7 @@
 //! failure.
 
 use std::net::SocketAddr;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -62,6 +64,8 @@ pub struct AppState {
     pub demo: DemoHook,
     /// The nested service routers, for in-process calls.
     pub api: Router,
+    /// When the root router was built, for `deepana_uptime_seconds`.
+    pub started: Instant,
 }
 
 /// The services' routers, nested under their prefixes.
@@ -74,6 +78,7 @@ pub fn app_router(api: Router, state: AppState) -> Router {
     let own = Router::new()
         .route("/", get(dashboard))
         .route("/api/stream", get(stream_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/api/commons/report", get(commons_report))
         .route("/api/commons/verify", post(commons_verify))
         .route("/api/demo/alert", post(demo_alert))
@@ -84,6 +89,11 @@ pub fn app_router(api: Router, state: AppState) -> Router {
 
 async fn dashboard() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Html(DASHBOARD_HTML)).into_response()
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let text = crate::metrics::render(&state.api, state.started).await;
+    ([(header::CONTENT_TYPE, forge::metrics::CONTENT_TYPE)], text).into_response()
 }
 
 async fn stream_handler(State(state): State<AppState>) -> Response {
@@ -212,7 +222,13 @@ pub async fn serve_on(
     hub.set_settings(settings);
     let poller = tokio::spawn(hub.clone().run(api.clone()));
     let demo = DemoHook::new(local);
-    let state = AppState { hub: hub.clone(), commons: commons.clone(), demo: demo.clone(), api: api.clone() };
+    let state = AppState {
+        hub: hub.clone(),
+        commons: commons.clone(),
+        demo: demo.clone(),
+        api: api.clone(),
+        started: Instant::now(),
+    };
     let app = app_router(api.clone(), state);
 
     // An existing demo alert gets this process's secret and webhook URL.

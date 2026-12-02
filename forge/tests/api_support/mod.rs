@@ -53,6 +53,7 @@ struct Script {
     failures: Vec<(String, LensCallError)>,
     health: Result<LensHealth, LensCallError>,
     health_delay: Duration,
+    health_calls: usize,
 }
 
 impl ScriptedLens {
@@ -65,6 +66,7 @@ impl ScriptedLens {
                 failures: Vec::new(),
                 health: Ok(LensHealth { status: LensHealthStatus::Healthy, round_trip_ms: 4 }),
                 health_delay: Duration::ZERO,
+                health_calls: 0,
             }),
         })
     }
@@ -95,6 +97,11 @@ impl ScriptedLens {
     }
 
     /// Every SQL received, in order.
+    /// How many times `/health` was asked.
+    pub fn health_calls(&self) -> usize {
+        self.state.lock().unwrap().health_calls
+    }
+
     pub fn queries(&self) -> Vec<String> {
         self.state.lock().unwrap().queries.clone()
     }
@@ -133,7 +140,8 @@ impl LensApi for ScriptedLens {
 
     async fn health(&self) -> Result<LensHealth, LensCallError> {
         let (health, delay) = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.health_calls += 1;
             (state.health.clone(), state.health_delay)
         };
         tokio::time::sleep(delay).await;
