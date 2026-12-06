@@ -6,7 +6,7 @@
 //!    send, or the 1 s tick, whichever comes first. The tick is what picks
 //!    up retries as they fall due; the wake makes a fresh delivery go out
 //!    at once instead of on the next tick.
-//! 2. Claim due rows ([`Outbox::begin_attempt`]) until `max_in_flight`
+//! 2. Claim due rows ([`OutboxStore::begin_attempt`]) until `max_in_flight`
 //!    sends are running or nothing is due, and start a send for each.
 //!    **At most one delivery per alert is in flight**: the claim skips
 //!    every alert in the in-memory busy set, so a slow receiver gets its
@@ -14,8 +14,8 @@
 //! 3. Each send signs with a fresh timestamp ([`signer::sign`]), posts with
 //!    the configured timeout and redirects off, and reads at most
 //!    [`MAX_RESPONSE_EXCERPT`] bytes of a non-2xx body, for the error
-//!    message only. A 2xx is [`Outbox::record_success`]; anything else is
-//!    [`Outbox::record_failure`] with the next attempt
+//!    message only. A 2xx is [`OutboxStore::record_success`]; anything else is
+//!    [`OutboxStore::record_failure`] with the next attempt
 //!    [`RetryPolicy::delay`] from now.
 //!
 //! On shutdown it stops claiming, gives in-flight sends `shutdown_grace` to
@@ -23,13 +23,14 @@
 //! returns. An abandoned or crashed send already counted its attempt; its
 //! row is due again once its lease runs out.
 //!
-//! The outbox is synchronous SQLite, so every call to it runs on the
-//! blocking pool.
+//! The outbox is synchronous (SQLite or PostgreSQL), so every call to it
+//! runs on the blocking pool.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
@@ -38,7 +39,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 use tracing::{debug, info, warn};
 
-use super::outbox::{Attempt, Outbox, Recorded, clean_error};
+use super::outbox::{Attempt, OutboxStore, Recorded, clean_error};
 use super::{Clock, HEADER_ATTEMPT, HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, USER_AGENT_VALUE, signer};
 use crate::config::{ForgeError, ForgeResult};
 
@@ -131,9 +132,11 @@ pub(crate) fn build_client(timeout: Duration) -> ForgeResult<Client> {
 /// What one send needs; shared by every send task.
 struct Courier {
     http: Client,
-    outbox: Outbox,
+    outbox: Arc<dyn OutboxStore>,
     clock: Arc<dyn Clock>,
     retry: RetryPolicy,
+    /// Outcomes that arrived after their row had moved on.
+    stale_outcomes: Arc<AtomicU64>,
 }
 
 pub(crate) struct Dispatcher {
@@ -175,7 +178,7 @@ impl Dispatcher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         http: Client,
-        outbox: Outbox,
+        outbox: Arc<dyn OutboxStore>,
         clock: Arc<dyn Clock>,
         retry: RetryPolicy,
         max_in_flight: usize,
@@ -183,6 +186,7 @@ impl Dispatcher {
         shutdown_grace: Duration,
         wake: Arc<Notify>,
         shutdown: watch::Receiver<bool>,
+        stale_outcomes: Arc<AtomicU64>,
     ) -> Self {
         Self {
             courier: Arc::new(Courier {
@@ -190,6 +194,7 @@ impl Dispatcher {
                 outbox,
                 clock,
                 retry,
+                stale_outcomes,
             }),
             max_in_flight,
             tick,
@@ -314,6 +319,9 @@ async fn deliver(courier: Arc<Courier>, attempt: Attempt) {
             warn!(delivery_id = id, alert_id = %attempt.alert_id, attempt = number, %error, "webhook delivery failed; attempts exhausted");
         }
         (Ok(Ok(outcome)), _) => {
+            if outcome == Recorded::Stale {
+                courier.stale_outcomes.fetch_add(1, Ordering::Relaxed);
+            }
             debug!(delivery_id = id, attempt = number, ?outcome, "webhook outcome not recorded; the row has moved on");
         }
         (Ok(Err(err)), _) => {

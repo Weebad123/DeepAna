@@ -268,6 +268,7 @@ fn rig_full(budgets: Option<Budgets>, interpreter: Option<Interpreter>) -> Rig {
         shutdown,
         start_time: Instant::now(),
         health: Arc::default(),
+        coordinator: None,
     });
     let app = match budgets {
         Some(b) => router_with(Arc::clone(&state), b),
@@ -327,8 +328,11 @@ impl Reply {
 
 /// The headers every response carries, success or failure.
 #[track_caller]
-fn check_common_headers(headers: &HeaderMap) {
-    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "application/json");
+/// `prometheus`: the reply is `GET /metrics`'s text; everything else,
+/// errors included, is JSON.
+fn check_common_headers(headers: &HeaderMap, prometheus: bool) {
+    let expected = if prometheus { forge::metrics::CONTENT_TYPE } else { "application/json" };
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), expected);
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
     let id = headers.get("x-request-id").expect("X-Request-Id").to_str().unwrap();
@@ -336,11 +340,12 @@ fn check_common_headers(headers: &HeaderMap) {
 }
 
 async fn send(app: &Router, req: Request<Body>) -> Reply {
+    let metrics = req.uri().path() == "/metrics" && req.method() == axum::http::Method::GET;
     let response = app.clone().oneshot(req).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    check_common_headers(&headers);
+    check_common_headers(&headers, metrics && status.is_success());
     Reply { status, headers, body }
 }
 
@@ -780,6 +785,7 @@ async fn route_query_columns_say_what_their_values_are() {
             ("program".to_owned(), json!("program")),
             ("slot".to_owned(), json!("slot")),
             ("token_program".to_owned(), json!("program")),
+            ("tx_signature".to_owned(), json!("tx_signature")),
         ]
     );
 }
@@ -1001,7 +1007,11 @@ async fn route_health_has_the_documented_shape() {
         assert!(v["digest"].get(key).is_some(), "digest.{key}");
     }
     assert_eq!(v["quality"], json!({ "available": false, "overall": null, "as_of_slot": null, "age_secs": null }));
-    assert_eq!(v["store"], json!({ "available": true, "schema_version": 1, "anomalies": 1, "digests": 0 }));
+    assert_eq!(
+        v["store"],
+        json!({ "available": true, "backend": "sqlite", "schema_version": 1, "anomalies": 1, "digests": 0 })
+    );
+    assert!(v.get("coordination").is_none(), "no coordination section on SQLite");
 
     // Health never runs an audit, but shows the last one.
     get(&r.app, "/quality").await.ok();

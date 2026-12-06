@@ -10,7 +10,8 @@
 //! writes its Parquet files, cursor, skip log and change log
 //! (`changelog.jsonl`, the file FORGE tails) under `DIR`, and `DIR` is
 //! used as `LENS_DATA_DIR` (the flag wins over the variable). PRISM follows
-//! the Solana devnet tip through Helius and needs `HELIUS_API_KEY`. The two
+//! the tip of the Solana cluster in `PRISM_CLUSTER` (devnet when unset)
+//! through Helius and needs `HELIUS_API_KEY`. The two
 //! stop together: on Ctrl-C or SIGTERM, or as soon as either one fails.
 
 use std::ffi::OsString;

@@ -22,7 +22,7 @@
 //!    typo fails here rather than on the alert's first evaluation.
 //! 3. **Create** the alert in the registry (`409` for a taken name).
 //! 4. **Seed** its progress at LENS's `MAX(slot)` of `solana.slots`
-//!    ([`Registry::advance_progress`]), so it fires on rows from now on.
+//!    ([`RegistryStore::advance_progress`](crate::registry::RegistryStore::advance_progress)), so it fires on rows from now on.
 //!    With `solana.slots` still empty the alert is left unseeded and the
 //!    engine baselines it at its next gate. If the engine got there first,
 //!    its progress is kept. If the seed query fails, the alert is deleted
@@ -38,7 +38,7 @@
 //! `enabled`; at least one. Every field is validated before anything is
 //! written, and a changed `sql` is dry-run as above. Progress is kept,
 //! except that re-enabling a disabled alert clears it
-//! ([`Registry::set_enabled`]); the engine then baselines it again.
+//! ([`RegistryStore::set_enabled`](crate::registry::RegistryStore::set_enabled)); the engine then baselines it again.
 //! A rotated secret is not echoed back.
 //!
 //! # `GET /alerts/{id}/deliveries?limit=&status=`
@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ApiError, ApiJson, ApiPath, AppState, blocking, parse_query_string};
 use crate::lens_client::{VISIBILITY_SQL, max_slot_of};
-use crate::registry::{Alert, AlertUpdate, NewAlert, Registry, RegistryError, bind_alert_sql};
+use crate::registry::{Alert, AlertUpdate, NewAlert, RegistryError, bind_alert_sql};
 use crate::webhook::{Delivery, DeliveryStatus, outbox::MAX_LIST_LIMIT};
 
 /// Deliveries `GET /alerts/{id}/deliveries` returns without a `limit`.
@@ -431,13 +431,11 @@ async fn seed(state: &AppState, alert_id: &str) -> Result<Option<u64>, ApiError>
     };
     let registry = state.registry.clone();
     let alert_id = alert_id.to_owned();
-    blocking(move || {
-        registry.db().transaction("seed alert progress", |tx| match Registry::advance_progress(tx, &alert_id, slot) {
-            Ok(()) => Ok(Some(slot)),
-            // The engine baselined it in between, at or past `slot`.
-            Err(RegistryError::Conflict { .. }) => Ok(None),
-            Err(err) => Err(err),
-        })
+    blocking(move || match registry.advance_progress(&alert_id, slot) {
+        Ok(()) => Ok(Some(slot)),
+        // The engine baselined it in between, at or past `slot`.
+        Err(err) if matches!(err.as_registry_error(), Some(RegistryError::Conflict { .. })) => Ok(None),
+        Err(err) => Err(err),
     })
     .await
 }

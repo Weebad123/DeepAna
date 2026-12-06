@@ -4,7 +4,8 @@
 //! |-------------------|---------------------------------------------------------------|
 //! | `mod.rs`          | [`WebhookService`]: enqueue, release, wake, shutdown          |
 //! | [`signer`]        | HMAC-SHA256 signing and verification                          |
-//! | [`outbox`]        | [`Outbox`]: every read and write on the `deliveries` table     |
+//! | [`outbox`]        | [`OutboxStore`] and [`SqliteOutbox`]: the `deliveries` table   |
+//! | [`postgres_outbox`] | [`PostgresOutbox`]: the same, on PostgreSQL                 |
 //! | [`dispatcher`]    | claims due deliveries, sends them, schedules retries          |
 //!
 //! # Delivery contract
@@ -28,8 +29,10 @@
 //!
 //! # Calling pattern
 //!
-//! The evaluator enqueues in the transaction that advances the alert, and
-//! wakes the dispatcher only once that transaction has committed:
+//! The evaluator advances the alert and enqueues its delivery in one
+//! transaction ([`WebhookService::fire_alert`], which is
+//! [`OutboxStore::fire_alert`] at the service clock's time), and wakes the
+//! dispatcher only once that transaction has committed:
 //!
 //! ```ignore
 //! let delivery = NewDelivery {
@@ -38,16 +41,21 @@
 //!     payload,
 //!     release_after_slot: alert.wait_for_final.then_some(to_slot),
 //! };
-//! db.transaction("fire alert", |tx| {
-//!     Registry::advance_progress(tx, &alert.id, to_slot)?;
-//!     webhook.enqueue(tx, &delivery)?;
-//!     Ok(())
-//! })?;
-//! webhook.wake();
+//! if let Enqueued::Inserted { .. } = webhook.fire_alert(&alert.id, to_slot, &delivery)? {
+//!     webhook.wake();
+//! }
 //! ```
 //!
 //! Waking before the commit would let the dispatcher look for the row before
 //! it exists. Forgetting to wake only delays the send to the next tick.
+//!
+//! # Several instances
+//!
+//! On PostgreSQL every FORGE instance runs a dispatcher over the same
+//! outbox. A delivery is claimed by one of them, and an alert never has two
+//! deliveries in flight, whichever instances hold them (see
+//! `postgres_outbox.rs`). Only the engine's leader enqueues, through
+//! [`WebhookService::fire_alert_fenced`]; every instance sends.
 //!
 //! For a `wait_for_final` alert the row is `held` until the change log's
 //! `Final` event covers its `to_slot`; on every such event the engine calls
@@ -63,21 +71,26 @@
 
 pub mod dispatcher;
 pub mod outbox;
+pub mod postgres_outbox;
 pub mod signer;
 
 pub use dispatcher::RetryPolicy;
-pub use outbox::{Attempt, Delivery, DeliveryStatus, Enqueued, NewDelivery, Outbox, OutboxDepth, Recorded};
+pub use outbox::{
+    Attempt, Delivery, DeliveryStatus, Enqueued, NewDelivery, OutboxDepth, OutboxStore, Recorded, SqliteOutbox,
+};
+pub use postgres_outbox::PostgresOutbox;
 pub use signer::VerifyError;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Transaction;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
-use crate::registry::{Db, RegistryError};
+use crate::storage::StorageHandle;
+use crate::storage::lease::LeaseClaim;
 use dispatcher::Dispatcher;
 
 pub const HEADER_DELIVERY_ID: &str = "X-Forge-Delivery-Id";
@@ -183,7 +196,8 @@ impl WebhookSettings {
 
 /// The outbox and its running dispatcher.
 pub struct WebhookService {
-    outbox: Outbox,
+    stale_outcomes: Arc<AtomicU64>,
+    outbox: Arc<dyn OutboxStore>,
     clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
     shutdown: watch::Sender<bool>,
@@ -191,20 +205,26 @@ pub struct WebhookService {
 }
 
 impl WebhookService {
-    /// Start the dispatcher on `db` with [`WebhookSettings::from_config`]
-    /// and the system clock. Must be called inside a Tokio runtime.
-    pub fn start(config: &ForgeConfig, db: Db) -> ForgeResult<Self> {
-        Self::start_with(db, WebhookSettings::from_config(config), Arc::new(SystemClock))
+    /// Start the dispatcher on `storage` (the registry's database, either
+    /// backend) with [`WebhookSettings::from_config`] and the system clock.
+    /// Must be called inside a Tokio runtime.
+    pub fn start(config: &ForgeConfig, storage: impl Into<StorageHandle>) -> ForgeResult<Self> {
+        Self::start_with(storage, WebhookSettings::from_config(config), Arc::new(SystemClock))
     }
 
     /// [`Self::start`] with explicit settings and clock.
-    pub fn start_with(db: Db, settings: WebhookSettings, clock: Arc<dyn Clock>) -> ForgeResult<Self> {
+    pub fn start_with(
+        storage: impl Into<StorageHandle>,
+        settings: WebhookSettings,
+        clock: Arc<dyn Clock>,
+    ) -> ForgeResult<Self> {
         settings.validate()?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|err| ForgeError::webhook("dispatcher", format!("must be started inside a Tokio runtime: {err}")))?;
-        let outbox = Outbox::new(db, settings.max_attempts, settings.lease)?;
+        let outbox = storage.into().outbox(settings.max_attempts, settings.lease)?;
         let http = dispatcher::build_client(settings.request_timeout)?;
         let wake = Arc::new(Notify::new());
+        let stale_outcomes = Arc::new(AtomicU64::new(0));
         let (shutdown, shutdown_rx) = watch::channel(false);
         let dispatcher = Dispatcher::new(
             http,
@@ -216,9 +236,11 @@ impl WebhookService {
             settings.shutdown_grace,
             wake.clone(),
             shutdown_rx,
+            stale_outcomes.clone(),
         );
         let task = runtime.spawn(dispatcher.run());
         Ok(Self {
+            stale_outcomes,
             outbox,
             clock,
             wake,
@@ -227,14 +249,40 @@ impl WebhookService {
         })
     }
 
-    pub fn outbox(&self) -> &Outbox {
+    pub fn outbox(&self) -> &Arc<dyn OutboxStore> {
         &self.outbox
     }
 
-    /// [`Outbox::enqueue`] at the service clock's time, in the caller's
-    /// transaction. Call [`Self::wake`] after the commit.
-    pub fn enqueue(&self, tx: &Transaction<'_>, new: &NewDelivery) -> Result<Enqueued, RegistryError> {
-        Outbox::enqueue(tx, new, self.clock.now_ms())
+    /// [`OutboxStore::enqueue`] at the service clock's time. Call
+    /// [`Self::wake`] after it returns.
+    pub fn enqueue(&self, new: &NewDelivery) -> ForgeResult<Enqueued> {
+        self.outbox.enqueue(new, self.clock.now_ms())
+    }
+
+    /// [`OutboxStore::fire_alert`] at the service clock's time: advance the
+    /// alert to `to_slot` and enqueue `delivery` in one transaction. Call
+    /// [`Self::wake`] after it returns [`Enqueued::Inserted`].
+    pub fn fire_alert(&self, alert_id: &str, to_slot: u64, delivery: &NewDelivery) -> ForgeResult<Enqueued> {
+        self.outbox.fire_alert(alert_id, to_slot, delivery, self.clock.now_ms())
+    }
+
+    /// [`OutboxStore::fire_alert_fenced`] at the service clock's time: as
+    /// [`Self::fire_alert`], committed only while `lease` is held.
+    pub fn fire_alert_fenced(
+        &self,
+        lease: &LeaseClaim,
+        alert_id: &str,
+        to_slot: u64,
+        delivery: &NewDelivery,
+    ) -> ForgeResult<Enqueued> {
+        self.outbox.fire_alert_fenced(lease, alert_id, to_slot, delivery, self.clock.now_ms())
+    }
+
+    /// Outcomes this dispatcher reported too late: the row had been claimed
+    /// again (here or on another instance) or finished. Nothing was written
+    /// for them.
+    pub fn stale_outcomes(&self) -> u64 {
+        self.stale_outcomes.load(Ordering::Relaxed)
     }
 
     /// Have the dispatcher look for due rows now. Cheap; a wake while it is
@@ -265,12 +313,12 @@ impl WebhookService {
         self.outbox.depth(self.clock.now_ms())
     }
 
-    /// For the delivery history endpoint; see [`Outbox::list`].
+    /// For the delivery history endpoint; see [`OutboxStore::list`].
     pub fn list(&self, alert_id: &str, limit: usize) -> ForgeResult<Vec<Delivery>> {
         self.outbox.list(alert_id, limit)
     }
 
-    /// For the delivery history endpoint; see [`Outbox::list_with_status`].
+    /// For the delivery history endpoint; see [`OutboxStore::list_with_status`].
     pub fn history(&self, alert_id: &str, limit: usize, status: Option<DeliveryStatus>) -> ForgeResult<Vec<Delivery>> {
         self.outbox.list_with_status(alert_id, limit, status)
     }
@@ -337,7 +385,7 @@ mod tests {
 
     #[test]
     fn start_outside_a_runtime_is_an_error() {
-        let err = WebhookService::start_with(Db::open_in_memory(), settings(), Arc::new(SystemClock)).unwrap_err();
+        let err = WebhookService::start_with(crate::registry::Db::open_in_memory(), settings(), Arc::new(SystemClock)).unwrap_err();
         assert_eq!(err.kind(), "webhook_error", "{err}");
     }
 

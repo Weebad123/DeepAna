@@ -13,6 +13,10 @@ url.workspace = true
 # Store: anomalies, detector progress and digests in one SQLite file, so a
 # scan's anomalies and its progress commit in one transaction.
 rusqlite.workspace = true
+# Opt-in PostgreSQL backend (`*_STORAGE=postgres`).
+postgres.workspace = true
+r2d2.workspace = true
+r2d2_postgres.workspace = true
 # Store row types are serialised by the API; anomaly details and digest
 # bodies are stored as JSON.
 serde.workspace = true
@@ -41,6 +45,8 @@ uuid.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# `multi_instance_test` ticks several runners at once. Already in the build.
+futures-util.workspace = true
 # `api_test` drives the router in-process with `oneshot` and reads bodies.
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true

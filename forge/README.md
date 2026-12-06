@@ -61,8 +61,125 @@ cargo run -p forge                                    # LENS at http://127.0.0.1
 | `FORGE_WEBHOOK_MAX_ATTEMPTS` | `5` | `1..=20` |
 | `FORGE_WEBHOOK_TIMEOUT_SECS` | `10` | `1..=60` |
 | `FORGE_LOG_LEVEL` | `info` | `trace` `debug` `info` `warn` `error` |
+| `FORGE_STORAGE` | `sqlite` | `sqlite` or `postgres` |
+| `FORGE_DATABASE_URL` | none | PostgreSQL URL or `key=value` string; required with `postgres`, refused with `sqlite` |
+| `FORGE_PG_POOL_SIZE` | `8` | `1..=64` |
+| `FORGE_PG_STATEMENT_TIMEOUT_MS` | `30000` | `100..=600000` |
+| `FORGE_LEASE_TTL_MS` | `15000` | `1000..=300000`; PostgreSQL only |
+| `FORGE_HEARTBEAT_INTERVAL_MS` | a third of the lease TTL | `100..=` half the lease TTL; PostgreSQL only |
 
 A variable that is set but blank is rejected rather than treated as unset.
+
+### Storage backends
+
+SQLite is the default and needs nothing: one file at `FORGE_DB_PATH`, guarded
+by the sidecar `FORGE_DB_PATH.lock` so a second FORGE cannot open it.
+
+`FORGE_STORAGE=postgres` keeps the same tables (column for column; migrations
+in `forge/migrations/postgres/`) in the database `FORGE_DATABASE_URL` names.
+Behaviour, the HTTP API and error statuses are the same as on SQLite for one
+running instance; the conformance and parity tests check this. Unlike SQLite,
+PostgreSQL may be shared by several instances: see
+[Several instances](#several-instances-postgresql-only).
+
+* `FORGE_DB_PATH` and its lock file are not used, and nothing keeps a second
+  FORGE off the database: that is the point.
+* Migrations run at startup under `pg_advisory_lock`, each in its own
+  transaction, recorded in `schema_migrations(version, applied_at)`. A
+  schema newer than the binary is refused.
+* Give FORGE its own database (or schema, with
+  `?options=-csearch_path%3Dforge` in the URL). A schema holding tables that
+  are not FORGE's, ORACLE's included, is refused.
+* Each pooled connection runs with `statement_timeout = FORGE_PG_STATEMENT_TIMEOUT_MS`;
+  a timed-out statement is a storage error (500) and writes nothing.
+* Connections are made without TLS: a URL requiring it (`sslmode=require`)
+  fails at startup. Use a trusted network.
+* The URL (and its password) is never logged, never shown in `Debug`
+  output, and never repeated in an error. PostgreSQL errors are reduced to
+  their SQLSTATE and primary message, without the `DETAIL` that would repeat
+  row values.
+* `/health` reports the backend and the schema version. The PostgreSQL
+  schema version runs ahead of SQLite's: its later migrations add the
+  coordination tables, which SQLite does not have.
+
+### Several instances (PostgreSQL only)
+
+Run as many FORGE instances against one PostgreSQL database as you like,
+all with the same configuration. SQLite stays single-instance, behind its
+lock file, exactly as before.
+
+| | Runs on |
+|---|---|
+| HTTP API | every instance |
+| Webhook dispatcher | every instance |
+| Alert engine (reads the change log, evaluates, enqueues) | one instance at a time: the holder of the `alert_engine` lease |
+
+**Requirements**
+
+* Every instance must read the same change log at `FORGE_CHANGELOG_PATH`: put
+  it on a mount all of them share (read-only is enough). The position in it
+  is no longer `forge.checkpoint.json` but a row (`forge_checkpoint`) that
+  only the engine's leader reads and advances, in the same transaction as
+  the engine target it covers.
+* Give every instance the same `FORGE_LEASE_TTL_MS`.
+* Keep the instances' clocks in step (NTP). Leader election does not depend
+  on them, the database's clock decides; delivery claim leases
+  (`FORGE_VISIBILITY_TIMEOUT_SECS`) do, as they did before, and clocks that
+  disagree by more than that lease minus the request timeout can send a
+  delivery twice. Receivers dedupe on `X-Forge-Delivery-Id` either way.
+
+**Leases and failover**
+
+Each instance heartbeats into `instances` every
+`FORGE_HEARTBEAT_INTERVAL_MS`; a row three heartbeats old is dead. A lease
+(`leases`) lasts `FORGE_LEASE_TTL_MS` without renewal, by the database's
+clock. A leader that stops cleanly releases its lease and a follower leads
+at once; one that dies is replaced within one TTL. The new leader resumes
+from the committed checkpoint, as a restart does.
+
+Being leader in memory is never enough to write. Every leader-only write
+(alert progress and the delivery that goes with it, the engine target, the
+checkpoint) first checks the lease inside its own transaction, by the
+database's clock, and holds it for that transaction. A leader that was
+frozen past its TTL and wakes mid-pass gets a lease-lost error on its next
+write, commits nothing, and goes back to standby. A takeover waits for a
+write that already passed the check, so the old leader's last write and the
+new one's first never interleave.
+
+**The outbox**
+
+What held on one instance holds across all of them: progress and its outbox
+row commit together; one row per `(alert_id, to_slot)`; the attempt is
+recorded before the request is sent; an outcome lands only while the row is
+still pending and on the attempt it reports (a late one, from any instance,
+is stale); attempts are bounded. In addition:
+
+* a delivery is claimed by one instance;
+* an alert never has two deliveries in flight, on any instances, and its
+  deliveries go out in order. A claimant that dies holds its alert back
+  only until its claim lease runs out;
+* instances do not wait for each other's claims, they skip to another
+  alert.
+
+**Observability**
+
+`/health` gains a `coordination` object: `instance_id`, every lease this
+instance wants with `held`, `age_ms`, `epoch` and (when held elsewhere)
+`holder`, `engine_leader`, `live_instances`, the connection `pool`, and the
+counters below. A standby instance is healthy. `/metrics` gains
+`forge_lease_held{name}`, `forge_lease_age_seconds{name}`,
+`forge_lease_takeovers_total`, `forge_claim_conflicts_total`,
+`forge_stale_outcomes_total` and `forge_pool_connections{state}`. None of
+this appears on SQLite.
+
+**Upgrading** from the single-instance PostgreSQL build: stop the old
+instance first. A new FORGE refuses to start while an old one is running on
+the database, and an old one refuses the new schema version.
+
+Tests: set `DEEPANA_TEST_DATABASE_URL` to a `postgres://` URL of a role that
+may `CREATE DATABASE`, and every PostgreSQL test runs on its own throwaway
+database. Unset, they are skipped with a note; `DEEPANA_REQUIRE_PG=1` makes
+that a failure.
 
 ## API
 

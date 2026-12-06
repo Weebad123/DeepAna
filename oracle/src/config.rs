@@ -18,6 +18,27 @@
 //! | `ORACLE_ANOMALY_THRESHOLD`       | `anomaly_threshold`      | `3.5`       | finite decimal, `1.0..=20.0`                      |
 //! | `ORACLE_DETECT_ENABLED`          | `detect_enabled`         | `true`      | `true` or `false`                                 |
 //! | `ORACLE_LOG_LEVEL`               | `log_level`              | `info`      | `error`, `warn`, `info`, `debug` or `trace`       |
+//! | `ORACLE_STORAGE`                 | `storage.backend`        | `sqlite`    | `sqlite` or `postgres` (case-insensitive)         |
+//! | `ORACLE_DATABASE_URL`            | `storage.postgres.url`   | none        | PostgreSQL URL or `key=value` string; required with `postgres`, refused with `sqlite` |
+//! | `ORACLE_PG_POOL_SIZE`            | `storage.postgres.pool_size` | `8`     | `1..=64`                                          |
+//! | `ORACLE_PG_STATEMENT_TIMEOUT_MS` | `storage.postgres.statement_timeout_ms` | `30000` | `100..=600000`                         |
+//! | `ORACLE_LEASE_TTL_MS`            | `storage.coordination.lease_ttl_ms` | `15000` | `1000..=300000`; PostgreSQL only           |
+//! | `ORACLE_HEARTBEAT_INTERVAL_MS`   | `storage.coordination.heartbeat_interval_ms` | a third of the lease TTL | `100..=` half the lease TTL; PostgreSQL only |
+//!
+//! SQLite is the default: one file at `db_path`, guarded by the sidecar
+//! `{db_path}.lock`. `ORACLE_STORAGE=postgres` keeps the same tables in the
+//! PostgreSQL database `ORACLE_DATABASE_URL` names instead; `db_path` and
+//! its lock file are then not used. Give ORACLE its own database (or schema,
+//! via the URL's `options=-csearch_path=...`), never FORGE's: ORACLE refuses
+//! a schema holding tables that are not its own. Any number of ORACLE
+//! instances may share one PostgreSQL database: each detector, and the
+//! digest scheduler, runs on whichever instance holds its lease
+//! (`ORACLE_LEASE_TTL_MS`, renewed every `ORACLE_HEARTBEAT_INTERVAL_MS`),
+//! and another instance takes over within one lease TTL when that one dies.
+//! Connections
+//! are made without TLS (`NoTls`); a URL requiring TLS fails at startup. The
+//! URL is never logged, never shown by `Debug`, and never repeated in an
+//! error.
 //!
 //! `lens_url` must use `http` or `https`, name a host, and carry no
 //! credentials, query string or fragment; port 0 is rejected. A trailing `/`
@@ -113,6 +134,8 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
+use forge::storage::pg::{StorageSettings, StorageVars, read_storage_settings};
+
 pub const ENV_LENS_URL: &str = "ORACLE_LENS_URL";
 pub const ENV_DB_PATH: &str = "ORACLE_DB_PATH";
 pub const ENV_LENS_TIMEOUT_SECS: &str = "ORACLE_LENS_TIMEOUT_SECS";
@@ -125,8 +148,25 @@ pub const ENV_ANOMALY_THRESHOLD: &str = "ORACLE_ANOMALY_THRESHOLD";
 pub const ENV_DETECT_ENABLED: &str = "ORACLE_DETECT_ENABLED";
 pub const ENV_LOG_LEVEL: &str = "ORACLE_LOG_LEVEL";
 
+pub const ENV_STORAGE: &str = "ORACLE_STORAGE";
+pub const ENV_DATABASE_URL: &str = "ORACLE_DATABASE_URL";
+pub const ENV_PG_POOL_SIZE: &str = "ORACLE_PG_POOL_SIZE";
+pub const ENV_PG_STATEMENT_TIMEOUT_MS: &str = "ORACLE_PG_STATEMENT_TIMEOUT_MS";
+pub const ENV_LEASE_TTL_MS: &str = "ORACLE_LEASE_TTL_MS";
+pub const ENV_HEARTBEAT_INTERVAL_MS: &str = "ORACLE_HEARTBEAT_INTERVAL_MS";
+
+/// The storage variables, for FORGE's shared `read_storage_settings`.
+pub const STORAGE_VARS: StorageVars = StorageVars {
+    storage: ENV_STORAGE,
+    database_url: ENV_DATABASE_URL,
+    pool_size: ENV_PG_POOL_SIZE,
+    statement_timeout_ms: ENV_PG_STATEMENT_TIMEOUT_MS,
+    lease_ttl_ms: ENV_LEASE_TTL_MS,
+    heartbeat_interval_ms: ENV_HEARTBEAT_INTERVAL_MS,
+};
+
 /// Every variable [`OracleConfig::load`] reads.
-pub const ENV_VARS: [&str; 11] = [
+pub const ENV_VARS: [&str; 17] = [
     ENV_LENS_URL,
     ENV_DB_PATH,
     ENV_LENS_TIMEOUT_SECS,
@@ -138,6 +178,12 @@ pub const ENV_VARS: [&str; 11] = [
     ENV_ANOMALY_THRESHOLD,
     ENV_DETECT_ENABLED,
     ENV_LOG_LEVEL,
+    ENV_STORAGE,
+    ENV_DATABASE_URL,
+    ENV_PG_POOL_SIZE,
+    ENV_PG_STATEMENT_TIMEOUT_MS,
+    ENV_LEASE_TTL_MS,
+    ENV_HEARTBEAT_INTERVAL_MS,
 ];
 
 pub const DEFAULT_DETECT_ENABLED: bool = true;
@@ -225,6 +271,9 @@ pub struct OracleConfig {
     detect_enabled: bool,
     /// The level the host is asked to log at; one of [`LOG_LEVELS`].
     log_level: &'static str,
+    /// The backend and, for PostgreSQL, how to reach it. Its `Debug` never
+    /// shows the connection string.
+    storage: StorageSettings,
 }
 
 impl OracleConfig {
@@ -310,6 +359,21 @@ impl OracleConfig {
             })?,
         };
 
+        let storage = read_storage_settings(STORAGE_VARS, |var| {
+            read_string(&lookup, var, storage_field(var)).ok().flatten()
+        });
+        for var in [
+            ENV_STORAGE,
+            ENV_DATABASE_URL,
+            ENV_PG_POOL_SIZE,
+            ENV_PG_STATEMENT_TIMEOUT_MS,
+            ENV_LEASE_TTL_MS,
+            ENV_HEARTBEAT_INTERVAL_MS,
+        ] {
+            read_string(&lookup, var, storage_field(var))?;
+        }
+        let storage = storage.map_err(|(field, reason)| OracleError::config(field, reason))?;
+
         let db_path = validate_file_path("db_path", &raw_db_path)?;
 
         Ok(Self {
@@ -324,7 +388,13 @@ impl OracleConfig {
             anomaly_threshold,
             detect_enabled,
             log_level,
+            storage,
         })
+    }
+
+    /// The storage backend and its settings.
+    pub fn storage(&self) -> &StorageSettings {
+        &self.storage
     }
 
     /// Base URL of the LENS API, without a trailing `/`.
@@ -400,9 +470,16 @@ impl OracleConfig {
     /// to be called once, when the host starts ORACLE.
     ///
     /// Every field is safe to log: `lens_url` is rejected at load time if it
-    /// embeds credentials.
+    /// embeds credentials, and the PostgreSQL connection string is never
+    /// logged (only the backend and pool settings are).
     pub fn display(&self) {
+        let postgres = self.storage.postgres.as_ref();
         tracing::info!(
+            storage = %self.storage.backend,
+            pg_pool_size = postgres.map(|pg| pg.pool_size),
+            pg_statement_timeout_ms = postgres.map(|pg| pg.statement_timeout_ms),
+            lease_ttl_ms = postgres.map(|_| self.storage.coordination.lease_ttl_ms),
+            heartbeat_interval_ms = postgres.map(|_| self.storage.coordination.heartbeat_interval_ms),
             lens_url = %self.lens_url,
             db_path = %self.db_path.display(),
             lens_timeout_secs = self.lens_timeout_secs,
@@ -439,6 +516,19 @@ where
 }
 
 /// A trimmed, non-empty UTF-8 value, or `None` when `var` is unset.
+/// The config field a storage variable sets, for errors about the value
+/// itself (blank, not UTF-8).
+fn storage_field(var: &str) -> &'static str {
+    match var {
+        ENV_STORAGE => "storage",
+        ENV_DATABASE_URL => "database_url",
+        ENV_PG_POOL_SIZE => "pg_pool_size",
+        ENV_PG_STATEMENT_TIMEOUT_MS => "pg_statement_timeout_ms",
+        ENV_LEASE_TTL_MS => "lease_ttl_ms",
+        _ => "heartbeat_interval_ms",
+    }
+}
+
 fn read_string<F>(lookup: &F, var: &str, field: &str) -> OracleResult<Option<String>>
 where
     F: Fn(&str) -> Option<OsString>,

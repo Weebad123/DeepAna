@@ -6,9 +6,12 @@ is a CLI rather than a service, is run in-process on demand for the
 dashboard's verify panel.
 
 ```sh
-export HELIUS_API_KEY="my-key-here"     # PRISM follows the devnet tip through Helius
+export HELIUS_API_KEY="my-key-here"     # PRISM follows the cluster tip through Helius
 cargo run -p deepana -- --parquet-directory ./data --open
 ```
+
+`deepana backfill` fills historical slots into the same directory; see
+[Backfill](#backfill).
 
 | Flag | Meaning |
 |------|---------|
@@ -20,12 +23,62 @@ cargo run -p deepana -- --parquet-directory ./data --open
 |----------|---------|---------|
 | `DEEPANA_PORT` | `8099` | DeepAna listens on `127.0.0.1:<port>` |
 | `DEEPANA_LOG_LEVEL` | `info` | `trace` `debug` `info` `warn` `error` |
+| `PRISM_CLUSTER` | `devnet` | The cluster PRISM ingests: `devnet`, `mainnet` (`mainnet-beta`) or `staked-mainnet`. A data directory belongs to one cluster: the change log refuses to open for another. |
+| `PRISM_GRPC_ENDPOINT` | unset | A Yellowstone-style gRPC endpoint. When set, PRISM is woken by its slot stream instead of polling for the tip, and polls whenever the stream is stale. |
+| `PRISM_GRPC_X_TOKEN` | none | The endpoint's `x-token`. |
+| `PRISM_STREAM_STALL_SECS` | `5` | Silence on the stream after which PRISM falls back to polling and reconnects. |
 
 Tuning variables of the services (`LENS_QUERY_TIMEOUT_SECS`,
 `FORGE_POLL_INTERVAL_MS`, `ORACLE_BUCKET_SECS`, ...) still apply. Variables
 that name a location (`LENS_DATA_DIR`, `FORGE_DB_PATH`,
 `FORGE_CHANGELOG_PATH`, `ORACLE_DB_PATH`, the LENS URLs, bind addresses) are
 ignored: DeepAna sets them itself from `<DIR>` and its port.
+
+## Backfill
+
+```sh
+deepana backfill --parquet-directory <DIR> --from-slot <N> --to-slot <M>
+                 [--concurrency 8] [--chunk-slots 1000] [--dry-run]
+```
+
+Fills the slots of `N..=M` that `<DIR>` does not hold yet, then exits. It
+reads the same cluster as the live run (`HELIUS_API_KEY`, `PRISM_CLUSTER`).
+
+| Flag | Meaning |
+|------|---------|
+| `--from-slot <N>`, `--to-slot <M>` | The range, both ends included. `M` must be finalized, and the RPC node must still have the lowest slot to be read. |
+| `--concurrency <N>` | Blocks fetched at once (default 8). They share PRISM's RPC rate limit. |
+| `--chunk-slots <N>` | Slots written, announced and recorded as one unit (default 1000). A chunk's rows are held in memory until it is flushed: on a cluster with large blocks (mainnet), use a smaller value. |
+| `--dry-run` | Print the holes that would be filled and the RPC calls expected, and exit. Needs no API key, makes no request, writes nothing. |
+
+```text
+$ deepana backfill --parquet-directory ./data --from-slot 100 --to-slot 1099 --chunk-slots 250 --dry-run
+backfill plan for slots 100..=1099
+  holes to fill: 2 (800 slots, 4 chunks)
+    100..=499  (400 slots)
+    700..=1099  (400 slots)
+  expected RPC calls: at most 806
+    getLatestBlockhash  1
+    getBlock (header)   1
+    getBlocks           4
+    getBlock            up to 800 (one per slot that holds a block; skipped slots cost none)
+dry run: no request was made and nothing was written
+```
+
+- **Stop the live DeepAna on `<DIR>` first.** The backfill writes to the
+  change log, which one process holds; it refuses to start otherwise. The
+  dry run does not need it.
+- **Live data is never touched.** Only slots that no existing file covers
+  and that lie below the live cursor are written; `cursor.json` and
+  `skipped_slots.log` are not written at all.
+- **Resumable.** Ctrl-C drops the chunk in progress and exits; a failure or
+  a crash leaves `<DIR>/backfill.json` saying what is done. Run the same
+  command again to continue.
+- Each committed chunk is one `backfill` event in `changelog.jsonl`. LENS
+  serves the new files after its next catalog refresh. FORGE ignores the
+  event, so alerts do not fire on backfilled history.
+
+The rules are in [prism/README.md](../prism/README.md#backfill).
 
 ## One directory
 
@@ -38,6 +91,7 @@ working directory.
   cursor.json          PRISM cursor
   changelog.jsonl      PRISM change log (FORGE and the dashboard tail it)
   skipped_slots.log    PRISM's skip audit log (once a slot is skipped)
+  backfill.json        PRISM's backfill ledger (once `deepana backfill` has run)
   forge.db             FORGE registry + forge.db.lock, forge.db-wal, forge.db-shm, forge.checkpoint.json
   oracle.db            ORACLE store + oracle.db.lock, oracle.db-wal, oracle.db-shm
 ```

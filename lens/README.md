@@ -46,7 +46,10 @@ cargo run -- --parquet-directory <directory_you_specify>
 ```
 
 With `--parquet-directory`, PRISM's ingestor runs in the same process. It
-follows the Solana devnet tip and writes its tables, cursor and skip log
+follows the tip of the Solana cluster named by `PRISM_CLUSTER` (`devnet`
+when unset; `mainnet` and `staked-mainnet` are the others), learns about new
+slots from a gRPC stream instead of polling when `PRISM_GRPC_ENDPOINT` is
+set (see PRISM's README, "Slot sources"), and writes its tables, cursor and skip log
 under the given directory, and LENS uses that directory as `LENS_DATA_DIR`. 
 Ctrl-C or SIGTERM stops both, and so does either one failing.
 

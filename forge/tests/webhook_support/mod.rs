@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{
-    Clock, Delivery, DeliveryStatus, Enqueued, NewAlert, NewDelivery, Registry, RetryPolicy, WebhookService,
+    Clock, Delivery, DeliveryStatus, Enqueued, NewAlert, NewDelivery, SqliteRegistry, RetryPolicy, WebhookService,
     WebhookSettings,
 };
 use sha2::{Digest, Sha256};
@@ -337,7 +339,7 @@ pub fn settings(max_attempts: u32, delays_secs: &[u64]) -> WebhookSettings {
 
 pub struct Harness {
     pub dir: TempDir,
-    pub registry: Registry,
+    pub registry: SqliteRegistry,
     pub clock: Arc<ManualClock>,
     pub service: WebhookService,
 }
@@ -345,12 +347,12 @@ pub struct Harness {
 impl Harness {
     pub fn new(settings: WebhookSettings) -> Self {
         let dir = TempDir::new();
-        let registry = Registry::open_path(dir.path().join("forge.db")).unwrap();
+        let registry = SqliteRegistry::open_path(dir.path().join("forge.db")).unwrap();
         Self::on(dir, registry, settings, ManualClock::new(T0))
     }
 
     /// A service on an existing database, as after a restart.
-    pub fn on(dir: TempDir, registry: Registry, settings: WebhookSettings, clock: Arc<ManualClock>) -> Self {
+    pub fn on(dir: TempDir, registry: SqliteRegistry, settings: WebhookSettings, clock: Arc<ManualClock>) -> Self {
         let service = WebhookService::start_with(registry.db().clone(), settings, clock.clone()).unwrap();
         Self { dir, registry, clock, service }
     }
@@ -372,14 +374,7 @@ impl Harness {
             payload: payload.into(),
             release_after_slot: hold.then_some(to_slot),
         };
-        let enqueued = self
-            .registry
-            .db()
-            .transaction("fire", |tx| {
-                Registry::advance_progress(tx, alert_id, to_slot)?;
-                self.service.enqueue(tx, &delivery)
-            })
-            .unwrap();
+        let enqueued = self.service.fire_alert(alert_id, to_slot, &delivery).unwrap();
         self.service.wake();
         match enqueued {
             Enqueued::Inserted { delivery_id } => delivery_id,
@@ -422,7 +417,7 @@ impl Harness {
     }
 }
 
-pub fn create_alert(registry: &Registry, name: &str, url: &str, secret: &str) -> String {
+pub fn create_alert(registry: &SqliteRegistry, name: &str, url: &str, secret: &str) -> String {
     registry
         .create_alert(NewAlert {
             name: name.into(),
@@ -435,7 +430,7 @@ pub fn create_alert(registry: &Registry, name: &str, url: &str, secret: &str) ->
         .id
 }
 
-pub fn stored_payload_bytes(registry: &Registry, delivery_id: &str) -> Vec<u8> {
+pub fn stored_payload_bytes(registry: &SqliteRegistry, delivery_id: &str) -> Vec<u8> {
     registry
         .db()
         .with_conn("payload", |conn| {

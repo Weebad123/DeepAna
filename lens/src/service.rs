@@ -24,9 +24,14 @@
 //!   cursor.json  changelog.jsonl  skipped_slots.log             PRISM's own files
 //! ```
 //!
-//! It follows the Solana devnet tip through Helius and needs
-//! `HELIUS_API_KEY`. It is built before [`start`] returns, so a missing key
-//! (or a change log another process holds) fails the start, not later.
+//! It follows a Solana cluster's tip through Helius and needs
+//! `HELIUS_API_KEY`. The cluster is `PRISM_CLUSTER` (`devnet`, `mainnet`,
+//! `staked-mainnet`), devnet when unset. With `PRISM_GRPC_ENDPOINT` set,
+//! PRISM is woken by that Yellowstone gRPC slot stream instead of polling
+//! for the tip, and polls whenever the stream is stale (see
+//! [`prism::stream`]). It is built before [`start`] returns, so a missing
+//! key, an unknown cluster (or a change log another process holds) fails
+//! the start, not later.
 //! [`LensServiceConfig::with_prism_adapter`] swaps Helius for any
 //! [`ChainAdapter`], so PRISM can run offline (tests).
 //!
@@ -67,7 +72,10 @@ use prism::adapter::ChainAdapter;
 use prism::changelog::{ChangeLog, LocalChangeLog};
 use prism::commitment::CommitmentTracker;
 use prism::compaction::{CompactionConfig, CompactionHandle, Compactor};
-use prism::ingestor::{Cluster, Ingestor, IngestorConfig, helius_api_key_from_env, helius_solana_adapter};
+use prism::ingestor::{
+    Cluster, Ingestor, IngestorConfig, cluster_from_env, helius_api_key_from_env, helius_solana_adapter,
+};
+use prism::stream::{GrpcSlotSource, GrpcSlotSourceConfig};
 use prism::storage::TableKind;
 use prism::storage::partition::CHAIN_DIR;
 use tokio::task::{JoinError, JoinHandle};
@@ -78,8 +86,9 @@ use crate::config::{ENV_DATA_DIR, LensConfig};
 use crate::engine::QueryEngine;
 use crate::error::{LensError, LensResult};
 
-/// The cluster PRISM ingests when LENS runs it.
-pub const PRISM_CLUSTER: Cluster = Cluster::Devnet;
+/// The cluster PRISM ingests when LENS runs it and `PRISM_CLUSTER`
+/// ([`prism::ingestor::PRISM_CLUSTER_ENV`]) is unset.
+pub const PRISM_CLUSTER: Cluster = prism::ingestor::DEFAULT_CLUSTER;
 /// PRISM's task name, in [`LensError::TaskFailed`].
 pub const PRISM_TASK: &str = "prism";
 /// The catalog refresh task's name.
@@ -145,7 +154,9 @@ pub fn create_table_dirs(dir: &Path) -> LensResult<()> {
     Ok(())
 }
 
-/// PRISM's ingestor over Helius, writing under `data_dir`.
+/// PRISM's ingestor over Helius, writing under `data_dir`. The cluster is
+/// the environment's `PRISM_CLUSTER`, [`PRISM_CLUSTER`] when unset; with
+/// `PRISM_GRPC_ENDPOINT` set, new slots are learned from that gRPC stream.
 ///
 /// One change log, `{data_dir}/changelog.jsonl`, is shared by all three
 /// producers: the finality poller (`Final`), and through the ingestor the
@@ -154,9 +165,24 @@ pub fn create_table_dirs(dir: &Path) -> LensResult<()> {
 pub async fn build_ingestor(data_dir: &Path) -> LensResult<Ingestor> {
     let startup = |err: prism::types::error::PrismError| LensError::prism("startup", err);
     let api_key = helius_api_key_from_env().map_err(startup)?;
+    let cluster = cluster_from_env().map_err(startup)?;
+    let stream = GrpcSlotSourceConfig::from_env().map_err(startup)?;
     let adapter: Arc<dyn ChainAdapter> =
-        Arc::new(helius_solana_adapter(&api_key, PRISM_CLUSTER).await.map_err(startup)?);
-    build_ingestor_with(adapter, data_dir)
+        Arc::new(helius_solana_adapter(&api_key, cluster).await.map_err(startup)?);
+    let ingestor = build_ingestor_with(Arc::clone(&adapter), data_dir)?;
+    let Some(stream) = stream else {
+        return Ok(ingestor);
+    };
+    // Stopped with the ingestor; until its first frame it polls.
+    let source = GrpcSlotSource::connect(
+        stream,
+        adapter,
+        ingestor.config().commitment,
+        ingestor.config().tip_poll_interval,
+        ingestor.shutdown_token(),
+    )
+    .map_err(startup)?;
+    Ok(ingestor.with_slot_source(Arc::new(source)))
 }
 
 /// [`build_ingestor`] over `adapter` instead of Helius: the same change log,

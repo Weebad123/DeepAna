@@ -509,6 +509,12 @@ fn every_variable_rejects_empty_and_whitespace_only_values() {
         (ENV_ANOMALY_THRESHOLD, "anomaly_threshold"),
         (ENV_DETECT_ENABLED, "detect_enabled"),
         (ENV_LOG_LEVEL, "log_level"),
+        (ENV_STORAGE, "storage"),
+        (ENV_DATABASE_URL, "database_url"),
+        (ENV_PG_POOL_SIZE, "pg_pool_size"),
+        (ENV_PG_STATEMENT_TIMEOUT_MS, "pg_statement_timeout_ms"),
+        (ENV_LEASE_TTL_MS, "lease_ttl_ms"),
+        (ENV_HEARTBEAT_INTERVAL_MS, "heartbeat_interval_ms"),
     ];
     assert_eq!(fields.len(), ENV_VARS.len());
     for (var, _) in fields {

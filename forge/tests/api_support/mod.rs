@@ -18,10 +18,12 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::config::{ENV_CHANGELOG_PATH, ENV_DB_PATH};
 use forge::{
     AlertEngine, AppState, ChangelogReader, CheckpointStore, Delivery, EngineSettings, ErrorBody, ForgeConfig,
-    LensApi, LensCallError, LensHealth, LensHealthStatus, LensResponse, NewDelivery, Registry, RetryPolicy,
+    LensApi, LensCallError, LensHealth, LensHealthStatus, LensResponse, NewDelivery, RegistryStore, RetryPolicy,
     SystemClock, VISIBILITY_SQL, Visibility, WebhookService, WebhookSettings, router,
 };
 use http_body_util::BodyExt;
@@ -29,6 +31,9 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
 use crate::common::TempDir;
+
+#[path = "../pg_support/mod.rs"]
+pub mod pg_support;
 
 pub type Row = Map<String, Value>;
 
@@ -185,33 +190,49 @@ pub fn webhook_settings() -> WebhookSettings {
 pub struct Api {
     pub dir: TempDir,
     pub lens: Arc<ScriptedLens>,
-    pub registry: Arc<Registry>,
+    pub registry: Arc<dyn RegistryStore>,
     pub webhook: Arc<WebhookService>,
     pub engine: AlertEngine,
     pub config: Arc<ForgeConfig>,
     pub router: Router,
+    /// The PostgreSQL database, for [`Api::postgres`]; dropped last.
+    pub pg: Option<pg_support::TestDatabase>,
 }
 
 impl Api {
     /// Must run inside a Tokio runtime (the webhook service starts here).
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// [`Api::new`] on a fresh PostgreSQL database (`FORGE_STORAGE=postgres`),
+    /// or `None` when the PostgreSQL tests are skipped.
+    pub fn postgres() -> Option<Self> {
+        Some(Self::build(Some(pg_support::TestDatabase::create("forge_api")?)))
+    }
+
+    fn build(pg: Option<pg_support::TestDatabase>) -> Self {
         let dir = TempDir::new();
-        let vars: HashMap<&str, OsString> = HashMap::from([
+        let mut vars: HashMap<&str, OsString> = HashMap::from([
             (ENV_CHANGELOG_PATH, dir.path().join("changelog.jsonl").into_os_string()),
             (ENV_DB_PATH, dir.path().join("forge.db").into_os_string()),
         ]);
+        if let Some(db) = &pg {
+            vars.insert(forge::config::ENV_STORAGE, "postgres".into());
+            vars.insert(forge::config::ENV_DATABASE_URL, db.url().into());
+        }
         let config = Arc::new(ForgeConfig::from_lookup(|name| vars.get(name).cloned()).unwrap());
-        let registry = Arc::new(Registry::open(&config).unwrap());
-        let webhook = Arc::new(
-            WebhookService::start_with(registry.db().clone(), webhook_settings(), Arc::new(SystemClock)).unwrap(),
-        );
+        let storage = forge::storage::open(&config).unwrap();
+        let registry = storage.registry.clone();
+        let webhook =
+            Arc::new(WebhookService::start_with(storage.handle.clone(), webhook_settings(), Arc::new(SystemClock)).unwrap());
         let reader = ChangelogReader::open(&config, CheckpointStore::for_config(&config)).unwrap();
         let lens = ScriptedLens::new();
         let engine =
             AlertEngine::with_settings(registry.clone(), reader, lens.clone(), webhook.clone(), engine_settings())
                 .unwrap();
         let state = AppState::new(registry.clone(), lens.clone(), webhook.clone(), engine.handle(), config.clone());
-        Self { dir, lens, registry, webhook, engine, config, router: router(state) }
+        Self { dir, lens, registry, webhook, engine, config, router: router(state), pg }
     }
 
     // -- requests -----------------------------------------------------------
@@ -275,11 +296,7 @@ impl Api {
             payload: json!({ "to_slot": to_slot, "rows": [{ "note": "payload body" }] }).to_string(),
             release_after_slot: hold.then_some(to_slot),
         };
-        let enqueued = self
-            .registry
-            .db()
-            .transaction("test enqueue", |tx| self.webhook.enqueue(tx, &delivery))
-            .unwrap();
+        let enqueued = self.webhook.enqueue(&delivery).unwrap();
         self.webhook.wake();
         enqueued.delivery_id().to_owned()
     }

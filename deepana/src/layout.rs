@@ -8,6 +8,7 @@
 //!   cursor.json          PRISM's cursor
 //!   changelog.jsonl      PRISM's change log (FORGE and the dashboard tail it)
 //!   skipped_slots.log    PRISM's skip audit log
+//!   backfill.json        PRISM's backfill ledger (`deepana backfill`)
 //!   forge.db             FORGE's registry, plus forge.db.lock, forge.db-wal,
 //!                        forge.db-shm and forge.checkpoint.json
 //!   oracle.db            ORACLE's store, plus oracle.db.lock, oracle.db-wal,

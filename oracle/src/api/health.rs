@@ -15,7 +15,7 @@
 //!   "digest": { "state": "Idle", "last_window": [295000000, 295009999], "windows_built": 12, "lag_windows": 0,
 //!               "last_error": null },
 //!   "quality": { "available": true, "overall": "warn", "as_of_slot": 295000400, "age_secs": 120 },
-//!   "store": { "available": true, "schema_version": 1, "anomalies": 41, "digests": 12 }
+//!   "store": { "available": true, "backend": "sqlite", "schema_version": 1, "anomalies": 41, "digests": 12 }
 //! }
 //! ```
 //!
@@ -86,6 +86,9 @@ impl HealthStatus {
 pub struct HealthProbes {
     pub lens: LensSection,
     pub store: StoreSection,
+    /// Instances with a recent heartbeat; `None` without a coordinator, or
+    /// when the table could not be read.
+    pub live_instances: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -98,6 +101,28 @@ pub struct HealthResponse {
     pub digest: DigestSection,
     pub quality: QualitySection,
     pub store: StoreSection,
+    /// This instance among the others on the same database. Present only
+    /// when several instances may share it (PostgreSQL).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<CoordinationSection>,
+}
+
+/// This instance's identity, leases and connection pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CoordinationSection {
+    pub instance_id: String,
+    pub lease_ttl_ms: u64,
+    pub heartbeat_interval_ms: u64,
+    /// Whether the last heartbeat reached the database.
+    pub heartbeat_ok: bool,
+    /// Every lease this instance wants (one per enabled detector, and the
+    /// digest scheduler's): whether it holds it, and for how long it has.
+    pub leases: Vec<forge::coordination::LeaseStatus>,
+    /// Instances with a recent heartbeat, this one included; `null` when
+    /// the table could not be read.
+    pub live_instances: Option<u64>,
+    pub lease_takeovers: u64,
+    pub pool: Option<forge::storage::PoolState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -150,6 +175,8 @@ pub struct QualitySection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoreSection {
     pub available: bool,
+    /// `sqlite` or `postgres`; `null` when the store could not be read.
+    pub backend: Option<forge::storage::StorageBackend>,
     pub schema_version: Option<u32>,
     pub anomalies: Option<u64>,
     pub digests: Option<u64>,
@@ -161,6 +188,7 @@ pub fn detector_state_name(state: &DetectorState) -> (&'static str, Option<Strin
         DetectorState::Disabled => ("Disabled", None),
         DetectorState::Baselined => ("Baselined", None),
         DetectorState::UpToDate => ("UpToDate", None),
+        DetectorState::Standby => ("Standby", None),
         DetectorState::CatchingUp => ("CatchingUp", None),
         DetectorState::NotReady(m) => ("NotReady", Some(m.clone())),
         DetectorState::Retrying(m) => ("Retrying", Some(m.clone())),
@@ -177,6 +205,7 @@ const fn digest_state_name(state: &DigestState) -> &'static str {
         DigestState::NotReady => "NotReady",
         DigestState::AheadOfData => "AheadOfData",
         DigestState::Failing => "Failing",
+        DigestState::Standby => "Standby",
     }
 }
 
@@ -200,11 +229,12 @@ async fn probe_store(state: &AppState) -> StoreSection {
     match tokio::time::timeout(STORE_PROBE_TIMEOUT, read).await {
         Ok(Ok(Ok(stats))) => StoreSection {
             available: true,
+            backend: Some(stats.backend),
             schema_version: Some(stats.schema_version),
             anomalies: Some(stats.anomalies),
             digests: Some(stats.digests),
         },
-        _ => StoreSection { available: false, schema_version: None, anomalies: None, digests: None },
+        _ => StoreSection { available: false, backend: None, schema_version: None, anomalies: None, digests: None },
     }
 }
 
@@ -218,14 +248,34 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<ApiJson<Health
 
 /// Probe LENS and the store, concurrently, each within its timeout.
 pub async fn probe(state: &AppState) -> HealthProbes {
-    let (lens, store) = tokio::join!(probe_lens(state), probe_store(state));
-    HealthProbes { lens, store }
+    let instances = async {
+        let coordinator = state.coordinator.clone()?;
+        let dead_after = coordinator.settings().dead_after();
+        let read = tokio::task::spawn_blocking(move || coordinator.store().instances(dead_after));
+        let rows = tokio::time::timeout(STORE_PROBE_TIMEOUT, read).await.ok()?.ok()?.ok()?;
+        Some(rows.iter().filter(|row| row.alive).count() as u64)
+    };
+    let (lens, store, live_instances) = tokio::join!(probe_lens(state), probe_store(state), instances);
+    HealthProbes { lens, store, live_instances }
 }
 
 /// The response for `probes` and ORACLE's in-memory state as of now. Reads
 /// nothing outside ORACLE's memory.
 pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
-    let HealthProbes { lens, store } = probes.clone();
+    let HealthProbes { lens, store, live_instances } = probes.clone();
+    let coordination = state.coordinator.as_ref().map(|coordinator| {
+        let own = coordinator.status();
+        CoordinationSection {
+            instance_id: own.instance_id,
+            lease_ttl_ms: own.lease_ttl_ms,
+            heartbeat_interval_ms: own.heartbeat_interval_ms,
+            heartbeat_ok: own.heartbeat_ok,
+            leases: own.leases,
+            live_instances,
+            lease_takeovers: own.lease_takeovers,
+            pool: state.store.pool_state(),
+        }
+    });
     let runner = state.detectors.status();
     let complete_max = runner.watermark.map(|w| w.complete_max);
     let items: Vec<DetectorItem> = runner
@@ -291,6 +341,11 @@ pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
     if quality.overall == Some(Overall::Fail) {
         degraded.push("the last quality report failed".to_owned());
     }
+    // A standby instance is healthy. One whose heartbeat fails cannot keep
+    // or take a lease.
+    if coordination.as_ref().is_some_and(|c| !c.heartbeat_ok) {
+        degraded.push("this instance's heartbeat is not reaching the database".to_owned());
+    }
     let status = if !unhealthy.is_empty() {
         HealthStatus::Unhealthy
     } else if !degraded.is_empty() {
@@ -309,6 +364,7 @@ pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
         digest,
         quality,
         store,
+        coordination,
     }
 }
 
@@ -318,6 +374,10 @@ pub const DETECTOR_STATES: [&str; 9] = [
 ];
 /// Every [`DigestState`] name, as a label value.
 pub const DIGEST_STATES: [&str; 6] = ["Idle", "Building", "Waiting", "NotReady", "AheadOfData", "Failing"];
+/// The state a detector or the digester is in on an instance that does not
+/// hold its lease. A label value only where there can be such an instance
+/// (PostgreSQL).
+pub const STANDBY_STATE: &str = "Standby";
 /// Every [`Overall`] verdict, as a label value.
 pub const QUALITY_VERDICTS: [&str; 4] = ["pass", "warn", "incomplete", "fail"];
 
@@ -348,7 +408,8 @@ pub fn render_metrics(state: &AppState) -> String {
     let probes = cached.as_ref().map_or_else(
         || HealthProbes {
             lens: LensSection { reachable: false, max_slot: None, round_trip_ms: None },
-            store: StoreSection { available: false, schema_version: None, anomalies: None, digests: None },
+            store: StoreSection { available: false, backend: None, schema_version: None, anomalies: None, digests: None },
+            live_instances: None,
         },
         |(probes, _)| probes.clone(),
     );
@@ -378,6 +439,36 @@ pub fn render_metrics(state: &AppState) -> String {
         }
     }
 
+    // `Standby` exists only where another instance can hold a lease.
+    let standby = state.coordinator.as_ref().map(|_| STANDBY_STATE);
+    if let Some(c) = &health.coordination {
+        let name = "oracle_lease_held";
+        prom::header(o, name, "gauge", "1 if this instance holds the lease.");
+        for lease in &c.leases {
+            prom::sample(o, name, &[("name", lease.name.as_str())], u64::from(lease.held));
+        }
+        let name = "oracle_lease_age_seconds";
+        prom::header(o, name, "gauge", "How long this instance has held the lease.");
+        for lease in &c.leases {
+            if let Some(ms) = lease.age_ms {
+                prom::sample_millis_as_seconds(o, name, &[("name", lease.name.as_str())], ms);
+            }
+        }
+        prom::counter(
+            o,
+            "oracle_lease_takeovers_total",
+            "Leases this instance took over from another instance.",
+            c.lease_takeovers,
+        );
+        if let Some(pool) = c.pool {
+            let name = "oracle_pool_connections";
+            prom::header(o, name, "gauge", "PostgreSQL pool connections, by state.");
+            prom::sample(o, name, &[("state", "idle")], u64::from(pool.idle));
+            prom::sample(o, name, &[("state", "in_use")], u64::from(pool.connections.saturating_sub(pool.idle)));
+            prom::sample(o, name, &[("state", "max")], u64::from(pool.max_size));
+        }
+    }
+
     let detectors = &health.detectors;
     if let Some(slot) = detectors.watermark {
         prom::gauge(o, "oracle_detector_watermark_slot", "Newest slot both tables covered at the last tick.", slot);
@@ -393,7 +484,7 @@ pub fn render_metrics(state: &AppState) -> String {
         let name = "oracle_detector_state";
         prom::header(o, name, "gauge", "1 for the detector's current state, 0 otherwise.");
         for d in &detectors.items {
-            for s in DETECTOR_STATES {
+            for s in DETECTOR_STATES.iter().copied().chain(standby) {
                 prom::sample(o, name, &[("detector", &d.id), ("state", s)], u64::from(s == d.state));
             }
         }
@@ -414,7 +505,8 @@ pub fn render_metrics(state: &AppState) -> String {
         }
     }
 
-    prom::one_hot(o, "oracle_digest_state", "1 for the digester's current state, 0 otherwise.", "state", &DIGEST_STATES, health.digest.state);
+    let digest_states: Vec<&str> = DIGEST_STATES.iter().copied().chain(standby).collect();
+    prom::one_hot(o, "oracle_digest_state", "1 for the digester's current state, 0 otherwise.", "state", &digest_states, health.digest.state);
     prom::counter(o, "oracle_digest_windows_built_total", "Digest windows built since the process started.", health.digest.windows_built);
     prom::gauge(o, "oracle_digest_lag_windows", "Complete windows the digester has not built yet.", health.digest.lag_windows);
 

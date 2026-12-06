@@ -13,7 +13,10 @@
 //! written files, can no longer be invalidated. [`ChangeEvent::Correction`] is
 //! emitted by the reconciler when finalized slots on disk disagree with the
 //! chain: the slots from `from_slot` up are about to be deleted and ingested
-//! again, and their new `New` / `Skip` events follow. Wire format is JSON (see
+//! again, and their new `New` / `Skip` events follow. [`ChangeEvent::Backfill`]
+//! is emitted by the [backfill](crate::backfill) once per committed chunk of
+//! historical slots; those slots get no `New` or `Skip` events of their own.
+//! Wire format is JSON (see
 //! [`ChangeEvent::to_json`]), with a top-level `"event"` discriminator so the
 //! stream stays forward-compatible when new variants are added.
 //!
@@ -227,6 +230,20 @@ pub enum ChangeEvent {
         /// How many slots in `from_slot..=to_slot` were found wrong.
         affected: u64,
     },
+    /// A chunk of historical, finalized slots was written by the
+    /// [backfill](crate::backfill). Emitted once per committed chunk, after
+    /// its files are on disk, instead of one `New` per slot; slots of the
+    /// range that the chain skipped get no `Skip` event. Like every event,
+    /// it may be delivered more than once.
+    Backfill {
+        /// First slot of the chunk.
+        from_slot: u64,
+        /// Last slot of the chunk (inclusive).
+        to_slot: u64,
+        /// Rows written across all tables; 0 when the chain produced no
+        /// block in the range.
+        rows: u64,
+    },
 }
 
 impl ChangeEvent {
@@ -273,12 +290,17 @@ impl ChangeEvent {
         }
     }
 
+    /// Build a [`ChangeEvent::Backfill`].
+    pub const fn backfill(from_slot: u64, to_slot: u64, rows: u64) -> Self {
+        Self::Backfill { from_slot, to_slot, rows }
+    }
+
     /// The slot this event is about. Every variant has one; for a
-    /// correction it is `from_slot`.
+    /// correction and a backfill it is `from_slot`.
     pub const fn slot(&self) -> u64 {
         match self {
             Self::New { slot, .. } | Self::Skip { slot, .. } | Self::Final { slot, .. } => *slot,
-            Self::Correction { from_slot, .. } => *from_slot,
+            Self::Correction { from_slot, .. } | Self::Backfill { from_slot, .. } => *from_slot,
         }
     }
 
@@ -289,6 +311,7 @@ impl ChangeEvent {
             Self::Skip { .. } => "skip",
             Self::Final { .. } => "final",
             Self::Correction { .. } => "correction",
+            Self::Backfill { .. } => "backfill",
         }
     }
 
@@ -308,11 +331,15 @@ impl ChangeEvent {
         matches!(self, Self::Correction { .. })
     }
 
+    pub const fn is_backfill(&self) -> bool {
+        matches!(self, Self::Backfill { .. })
+    }
+
     /// Parquet paths written for this event. Empty for every other kind.
     pub fn parquet_paths(&self) -> &[String] {
         match self {
             Self::New { parquet_paths, .. } => parquet_paths,
-            Self::Skip { .. } | Self::Final { .. } | Self::Correction { .. } => &[],
+            Self::Skip { .. } | Self::Final { .. } | Self::Correction { .. } | Self::Backfill { .. } => &[],
         }
     }
 
@@ -320,7 +347,7 @@ impl ChangeEvent {
     pub const fn skip_reason(&self) -> Option<SkipReason> {
         match self {
             Self::Skip { reason, .. } => Some(*reason),
-            Self::New { .. } | Self::Final { .. } | Self::Correction { .. } => None,
+            Self::New { .. } | Self::Final { .. } | Self::Correction { .. } | Self::Backfill { .. } => None,
         }
     }
 
@@ -328,7 +355,7 @@ impl ChangeEvent {
     pub fn block_datetime(&self) -> Option<DateTime<Utc>> {
         match self {
             Self::New { block_time, .. } => block_time.and_then(unix_to_datetime),
-            Self::Skip { .. } | Self::Final { .. } | Self::Correction { .. } => None,
+            Self::Skip { .. } | Self::Final { .. } | Self::Correction { .. } | Self::Backfill { .. } => None,
         }
     }
 
@@ -376,6 +403,9 @@ impl fmt::Display for ChangeEvent {
                 f,
                 "correction from={from_slot} to={to_slot} reason={reason} affected={affected}"
             ),
+            Self::Backfill { from_slot, to_slot, rows } => {
+                write!(f, "backfill from={from_slot} to={to_slot} rows={rows}")
+            }
         }
     }
 }

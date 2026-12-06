@@ -16,6 +16,36 @@
 //! | `FORGE_WEBHOOK_MAX_ATTEMPTS`    | `webhook_max_attempts`    | `5`                     | `1..=20`                                             |
 //! | `FORGE_WEBHOOK_TIMEOUT_SECS`    | `webhook_timeout_secs`    | `10`                    | `1..=60`                                             |
 //! | `FORGE_LOG_LEVEL`               | `log_level`               | `info`                  | `trace` `debug` `info` `warn` `error`                |
+//! | `FORGE_STORAGE`                 | `storage.backend`         | `sqlite`                | `sqlite` `postgres` (case-insensitive)               |
+//! | `FORGE_DATABASE_URL`            | `storage.postgres.url`    | none                    | PostgreSQL URL or `key=value` string; required with `postgres`, refused with `sqlite` |
+//! | `FORGE_PG_POOL_SIZE`            | `storage.postgres.pool_size` | `8`                  | `1..=64`                                             |
+//! | `FORGE_PG_STATEMENT_TIMEOUT_MS` | `storage.postgres.statement_timeout_ms` | `30000`   | `100..=600000`                                       |
+//! | `FORGE_LEASE_TTL_MS`            | `storage.coordination.lease_ttl_ms` | `15000`       | `1000..=300000`; PostgreSQL only                     |
+//! | `FORGE_HEARTBEAT_INTERVAL_MS`   | `storage.coordination.heartbeat_interval_ms` | a third of the lease TTL | `100..=` half the lease TTL; PostgreSQL only |
+//!
+//! # Storage
+//!
+//! SQLite is the default: one file at `db_path`, guarded by the sidecar
+//! `{db_path}.lock`. `FORGE_STORAGE=postgres` stores the same tables in the
+//! PostgreSQL database `FORGE_DATABASE_URL` names instead; `db_path` and its
+//! lock file are then not used. Give FORGE its own database (or schema, via
+//! the URL's `options=-csearch_path=...`): FORGE refuses a schema holding
+//! tables that are not its own. Connections are made without TLS (`NoTls`),
+//! so a URL requiring TLS (`sslmode=require`) fails at startup; reach the
+//! server over a trusted network.
+//!
+//! Any number of FORGE instances may share one PostgreSQL database. All of
+//! them serve the API and deliver webhooks; one at a time, the holder of
+//! the `alert_engine` lease, evaluates alerts. A lease lasts
+//! `FORGE_LEASE_TTL_MS` without renewal and is renewed every
+//! `FORGE_HEARTBEAT_INTERVAL_MS`, so when the leader dies another instance
+//! takes over within one lease TTL. Every instance must see the same change
+//! log at `FORGE_CHANGELOG_PATH` (a shared, read-only mount will do): the
+//! position in it is a row in the database, not a local file. Give all
+//! instances the same lease TTL.
+//!
+//! The URL holds a password. It is never logged, never shown by `Debug`,
+//! and never repeated in an error, including when it fails to parse.
 //!
 //! `lens_url` must use `http` or `https`, name a host, and carry no
 //! credentials, query string or fragment; port 0 is rejected. A trailing `/`
@@ -89,6 +119,8 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
+use crate::storage::pg::{StorageSettings, StorageVars, read_storage_settings};
+
 pub const ENV_CHANGELOG_PATH: &str = "FORGE_CHANGELOG_PATH";
 pub const ENV_LENS_URL: &str = "FORGE_LENS_URL";
 pub const ENV_DB_PATH: &str = "FORGE_DB_PATH";
@@ -98,9 +130,25 @@ pub const ENV_VISIBILITY_TIMEOUT_SECS: &str = "FORGE_VISIBILITY_TIMEOUT_SECS";
 pub const ENV_WEBHOOK_MAX_ATTEMPTS: &str = "FORGE_WEBHOOK_MAX_ATTEMPTS";
 pub const ENV_WEBHOOK_TIMEOUT_SECS: &str = "FORGE_WEBHOOK_TIMEOUT_SECS";
 pub const ENV_LOG_LEVEL: &str = "FORGE_LOG_LEVEL";
+pub const ENV_STORAGE: &str = "FORGE_STORAGE";
+pub const ENV_DATABASE_URL: &str = "FORGE_DATABASE_URL";
+pub const ENV_PG_POOL_SIZE: &str = "FORGE_PG_POOL_SIZE";
+pub const ENV_PG_STATEMENT_TIMEOUT_MS: &str = "FORGE_PG_STATEMENT_TIMEOUT_MS";
+pub const ENV_LEASE_TTL_MS: &str = "FORGE_LEASE_TTL_MS";
+pub const ENV_HEARTBEAT_INTERVAL_MS: &str = "FORGE_HEARTBEAT_INTERVAL_MS";
+
+/// The storage variables, for [`read_storage_settings`].
+pub const STORAGE_VARS: StorageVars = StorageVars {
+    storage: ENV_STORAGE,
+    database_url: ENV_DATABASE_URL,
+    pool_size: ENV_PG_POOL_SIZE,
+    statement_timeout_ms: ENV_PG_STATEMENT_TIMEOUT_MS,
+    lease_ttl_ms: ENV_LEASE_TTL_MS,
+    heartbeat_interval_ms: ENV_HEARTBEAT_INTERVAL_MS,
+};
 
 /// Every variable [`ForgeConfig::load`] reads.
-pub const ENV_VARS: [&str; 9] = [
+pub const ENV_VARS: [&str; 15] = [
     ENV_CHANGELOG_PATH,
     ENV_LENS_URL,
     ENV_DB_PATH,
@@ -110,6 +158,12 @@ pub const ENV_VARS: [&str; 9] = [
     ENV_WEBHOOK_MAX_ATTEMPTS,
     ENV_WEBHOOK_TIMEOUT_SECS,
     ENV_LOG_LEVEL,
+    ENV_STORAGE,
+    ENV_DATABASE_URL,
+    ENV_PG_POOL_SIZE,
+    ENV_PG_STATEMENT_TIMEOUT_MS,
+    ENV_LEASE_TTL_MS,
+    ENV_HEARTBEAT_INTERVAL_MS,
 ];
 
 /// LENS's default bind address (`lens::config::DEFAULT_BIND_ADDRESS`).
@@ -171,6 +225,9 @@ pub struct ForgeConfig {
     webhook_timeout_secs: u64,
     /// Lowercased tracing level.
     log_level: String,
+    /// The backend and, for PostgreSQL, how to reach it. Its `Debug` never
+    /// shows the connection string.
+    storage: StorageSettings,
 }
 
 impl ForgeConfig {
@@ -260,6 +317,22 @@ impl ForgeConfig {
             ));
         }
 
+        let storage = read_storage_settings(STORAGE_VARS, |var| {
+            // Blank and non-UTF-8 values fail here, like every other variable.
+            read_string(&lookup, var, storage_field(var)).ok().flatten()
+        });
+        for var in [
+            ENV_STORAGE,
+            ENV_DATABASE_URL,
+            ENV_PG_POOL_SIZE,
+            ENV_PG_STATEMENT_TIMEOUT_MS,
+            ENV_LEASE_TTL_MS,
+            ENV_HEARTBEAT_INTERVAL_MS,
+        ] {
+            read_string(&lookup, var, storage_field(var))?;
+        }
+        let storage = storage.map_err(|(field, reason)| ForgeError::config(field, reason))?;
+
         let changelog_path = validate_file_path("changelog_path", &raw_changelog_path)?;
         let db_path = validate_file_path("db_path", &raw_db_path)?;
         if db_path == changelog_path {
@@ -279,6 +352,7 @@ impl ForgeConfig {
             webhook_max_attempts,
             webhook_timeout_secs,
             log_level,
+            storage,
         })
     }
 
@@ -342,13 +416,25 @@ impl ForgeConfig {
         &self.log_level
     }
 
+    /// The storage backend and its settings.
+    pub fn storage(&self) -> &StorageSettings {
+        &self.storage
+    }
+
     /// Log the effective configuration as one structured `info` event. Meant
     /// to be called once, right after the tracing subscriber is installed.
     ///
     /// Every field is safe to log: `lens_url` is rejected at load time if it
-    /// embeds credentials.
+    /// embeds credentials, and the PostgreSQL connection string is never
+    /// logged (only the backend and pool settings are).
     pub fn display(&self) {
+        let postgres = self.storage.postgres.as_ref();
         tracing::info!(
+            storage = %self.storage.backend,
+            pg_pool_size = postgres.map(|pg| pg.pool_size),
+            pg_statement_timeout_ms = postgres.map(|pg| pg.statement_timeout_ms),
+            lease_ttl_ms = postgres.map(|_| self.storage.coordination.lease_ttl_ms),
+            heartbeat_interval_ms = postgres.map(|_| self.storage.coordination.heartbeat_interval_ms),
             changelog_path = %self.changelog_path.display(),
             lens_url = %self.lens_url,
             db_path = %self.db_path.display(),
@@ -366,6 +452,19 @@ impl ForgeConfig {
 // ---------------------------------------------------------------------------
 // Reading variables
 // ---------------------------------------------------------------------------
+
+/// The config field a storage variable sets, for errors about the value
+/// itself (blank, not UTF-8).
+fn storage_field(var: &str) -> &'static str {
+    match var {
+        ENV_STORAGE => "storage",
+        ENV_DATABASE_URL => "database_url",
+        ENV_PG_POOL_SIZE => "pg_pool_size",
+        ENV_PG_STATEMENT_TIMEOUT_MS => "pg_statement_timeout_ms",
+        ENV_LEASE_TTL_MS => "lease_ttl_ms",
+        _ => "heartbeat_interval_ms",
+    }
+}
 
 /// A non-blank path, or `None` when `var` is unset. Not checked on disk.
 fn read_path<F>(lookup: &F, var: &str, field: &str) -> ForgeResult<Option<PathBuf>>

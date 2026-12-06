@@ -26,9 +26,11 @@
 //! 2. Build the [`Catalog`], with the host's extra entities.
 //! 3. Build the [`Interpreter`] (it validates its phrase tables).
 //! 4. Build the LENS client, or take the host's. Building makes no request.
-//! 5. **Open the [`Store`]**: creates the file if missing and takes its
-//!    lock. The first side effect, so every failure before it touches
-//!    nothing on disk.
+//! 5. **Open the [`Store`]** on the configured backend: with SQLite it
+//!    creates the file if missing and takes its lock file; with PostgreSQL
+//!    (`ORACLE_STORAGE=postgres`) it takes the instance advisory lock,
+//!    migrates, and builds the pool. The first side effect, so every failure
+//!    before it touches nothing on disk or in the database.
 //! 6. Build the [`SpecRunner`], [`Profiler`], [`Auditor`], the detector
 //!    [`Runner`] and the [`Digester`].
 //! 7. Assemble the [`AppState`].
@@ -71,7 +73,8 @@
 //! # The store lock
 //!
 //! [`AppState`] holds the [`Store`], and every router holds an
-//! `Arc<AppState>`, so the database lock is held as long as any router
+//! `Arc<AppState>`, so the database lock (the SQLite lock file, or the
+//! PostgreSQL instance lock) is held as long as any router
 //! built by [`Oracle::router`] (or any clone of the state) is alive, even
 //! after `wait` has returned. A host that restarts ORACLE on the same
 //! database drops its old router first.
@@ -114,6 +117,8 @@ use intent::Interpreter;
 use profile::Profiler;
 use quality::Auditor;
 use spec::SpecRunner;
+use forge::coordination::Coordinator;
+use forge::storage::StorageBackend;
 use store::Store;
 
 /// How long each task may take to stop once ORACLE's token is cancelled.
@@ -122,6 +127,9 @@ pub const SHUTDOWN_GRACE_SECS: u64 = 10;
 pub const DETECT_TASK: &str = "detect";
 /// The digester's task name.
 pub const DIGEST_TASK: &str = "digest";
+/// This service's `role` in the `instances` table.
+pub const INSTANCE_ROLE: &str = "oracle";
+
 /// The supervisor itself, should it fail.
 pub const SUPERVISOR_TASK: &str = "supervisor";
 
@@ -155,6 +163,9 @@ pub struct AppState {
     pub start_time: Instant,
     /// The last health probes, for `GET /metrics`.
     pub health: Arc<forge::metrics::HealthCache<api::health::HealthProbes>>,
+    /// This instance's coordinator, when several instances may share the
+    /// database (PostgreSQL). `None` on SQLite.
+    pub coordinator: Option<Coordinator>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -283,6 +294,15 @@ impl Oracle {
         let specs = Arc::new(SpecRunner::new(Arc::clone(&catalog), Arc::clone(&lens), &config));
         let profiler = Arc::new(Profiler::new(Arc::clone(&lens)).with_catalog(Arc::clone(&catalog)));
         let auditor = Arc::new(Auditor::new(Arc::clone(&lens), Arc::clone(&clock)));
+        // PostgreSQL: this may be one of several instances. A coordinator
+        // keeps its heartbeat and competes for one lease per detector and
+        // one for the digest scheduler; each runs where its lease is.
+        let coordinator = match config.storage().backend {
+            StorageBackend::Sqlite => None,
+            StorageBackend::Postgres => {
+                Some(Coordinator::new(store.leases(), store.instance_id(), INSTANCE_ROLE, config.storage().coordination))
+            }
+        };
         let runner = Runner::with_detectors(
             store.clone(),
             Arc::clone(&lens),
@@ -290,6 +310,10 @@ impl Oracle {
             token.clone(),
             detectors.unwrap_or_else(default_detectors),
         );
+        let runner = match &coordinator {
+            Some(coordinator) => runner.with_coordinator(coordinator.clone()),
+            None => runner,
+        };
         let detector_handle = runner.handle();
         if !config.detect_enabled() {
             for id in detector_handle.ids() {
@@ -304,6 +328,10 @@ impl Oracle {
             clock,
             bucket_slots,
         );
+        let digester = match &coordinator {
+            Some(coordinator) => digester.with_coordinator(coordinator.clone()),
+            None => digester,
+        };
 
         // 7. The state.
         let state = Arc::new(AppState {
@@ -320,6 +348,7 @@ impl Oracle {
             shutdown: token.clone(),
             start_time: Instant::now(),
             health: Arc::default(),
+            coordinator: coordinator.clone(),
         });
 
         // 8. Read-only startup check.
@@ -333,7 +362,12 @@ impl Oracle {
             }
         }
 
-        // 9. The tasks.
+        // 9. The tasks. The coordinator first: its first tick has run when
+        //    this returns, so an instance alone on its database runs
+        //    everything from its first detector tick.
+        if let Some(coordinator) = &coordinator {
+            coordinator.start().await;
+        }
         let mut tasks = JoinSet::new();
         let mut names = HashMap::new();
         names.insert(tasks.spawn(runner.run()).id(), DETECT_TASK);
@@ -346,6 +380,18 @@ impl Oracle {
             Duration::from_secs(SHUTDOWN_GRACE_SECS),
             move || auditor.shutdown(),
         ));
+        // Once the tasks have stopped, hand the leases over at once rather
+        // than letting them run out.
+        let supervisor = tokio::spawn(async move {
+            let result = supervisor.await;
+            if let Some(coordinator) = coordinator {
+                coordinator.shutdown().await;
+            }
+            match result {
+                Ok(result) => result,
+                Err(err) => Err(OracleError::task_failed(SUPERVISOR_TASK, err.to_string())),
+            }
+        });
 
         info!(
             db_path = %config.db_path().display(),

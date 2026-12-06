@@ -272,12 +272,52 @@ impl ParquetWriter {
     /// Drops buffered rows at or above `from_slot` and recomputes the
     /// buffered range from what is left.
     fn rollback_buffers(&mut self, from_slot: u64) {
-        self.slot_buffer.retain(|row| row.slot < from_slot);
-        self.transaction_buffer.retain(|row| row.slot < from_slot);
-        self.instruction_buffer.retain(|row| row.slot < from_slot);
-        self.transfer_buffer.retain(|row| row.slot < from_slot);
+        self.retain_buffered(|slot| slot < from_slot);
+    }
+
+    /// Keeps only the buffered rows whose slot `keep` accepts and recomputes
+    /// the buffered range from what is left.
+    fn retain_buffered(&mut self, keep: impl Fn(u64) -> bool) {
+        self.slot_buffer.retain(|row| keep(row.slot));
+        self.transaction_buffer.retain(|row| keep(row.slot));
+        self.instruction_buffer.retain(|row| keep(row.slot));
+        self.transfer_buffer.retain(|row| keep(row.slot));
         self.first_buffered_slot = self.slot_buffer.iter().map(|row| row.slot).min();
         self.last_buffered_slot = self.slot_buffer.iter().map(|row| row.slot).max();
+    }
+
+    /// The range-limited [`rollback`](Storage::rollback), for the
+    /// [backfill](crate::backfill): every file under `{data_dir}/solana`
+    /// whose filename range lies entirely inside `from_slot..=to_slot` is
+    /// deleted, and buffered rows of those slots are dropped. Nothing else
+    /// is touched: a file that only overlaps the range, or lies above it, is
+    /// left exactly as it is, never truncated. Returns how many files were
+    /// deleted.
+    ///
+    /// Idempotent: on `Err`, calling it again finishes the job.
+    pub fn rollback_range(&mut self, from_slot: u64, to_slot: u64) -> PrismResult<u64> {
+        let root = PartitionKey::chain_root(&self.data_dir);
+        let files = list_parquet_files(&root)
+            .map_err(|err| PrismError::storage("all", (from_slot, to_slot), err))?;
+        let mut deleted = 0;
+        for path in files {
+            let Some(parsed) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(PartitionKey::parse_file_name)
+            else {
+                continue;
+            };
+            if parsed.from_slot >= from_slot && parsed.to_slot <= to_slot {
+                fs::remove_file(&path).map_err(|err| {
+                    PrismError::storage(parsed.table.as_str(), (parsed.from_slot, parsed.to_slot), err)
+                })?;
+                deleted += 1;
+            }
+        }
+        self.retain_buffered(|slot| slot < from_slot || slot > to_slot);
+        info!(from_slot, to_slot, deleted, "rolled back range");
+        Ok(deleted)
     }
 }
 

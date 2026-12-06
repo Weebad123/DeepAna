@@ -426,7 +426,9 @@ pub struct ApiJson<T>(pub T);
 impl<T: Serialize> IntoResponse for ApiJson<T> {
     fn into_response(self) -> Response {
         match serde_json::to_vec(&self.0) {
-            Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+            Ok(bytes) => {
+                (StatusCode::OK, [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], bytes).into_response()
+            }
             Err(err) => ApiError::internal(format!("serialising the response: {err}")).into_response(),
         }
     }

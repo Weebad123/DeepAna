@@ -1,6 +1,8 @@
 pub mod config;
+pub mod coordination;
 pub mod lens_client;
 pub mod metrics;
+pub mod storage;
 mod alerts;
 mod registry;
 mod changelog_reader;
@@ -15,4 +17,7 @@ pub use api::*;
 pub use webhook::*;
 pub use changelog_reader::*;
 pub use service::{ALERT_ENGINE_TASK, Forge, start};
+pub use coordination::{CoordinationStatus, Coordinator, LeaseStatus};
+pub use storage::lease::{Acquired, InstanceInfo, LeaseClaim, LeaseInfo, LeaseStore};
+pub use storage::{Storage, StorageBackend, StorageHandle};
 pub use config::{BoxError, ForgeConfig, ForgeError, ForgeResult};

@@ -67,7 +67,7 @@ pub struct ProcessedSlot {
 }
 
 impl ProcessedSlot {
-    fn with_data(slot: u64, block: NormalizedBlock, fetch_duration_ms: u64) -> Self {
+    pub(crate) fn with_data(slot: u64, block: NormalizedBlock, fetch_duration_ms: u64) -> Self {
         Self {
             slot,
             was_skipped: false,

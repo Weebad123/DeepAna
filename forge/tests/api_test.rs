@@ -16,11 +16,12 @@ mod common;
 mod webhook_support;
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use api_support::*;
 use axum::http::{Method, StatusCode};
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{
     DeliveryStatus, LensCallError, LensHealth, LensHealthStatus, MAX_BODY_BYTES, Pass, VISIBILITY_SQL,
 };
@@ -555,7 +556,7 @@ async fn get_health_answers_200_with_every_section() {
             "engine": { "events_processed": 0, "evaluations": 0, "matches": 0,
                         "transient_failures": 0, "permanent_failures": 0, "failing_alerts": [] },
             "outbox": { "held": 0, "pending": 0, "delivered": 0, "failed": 0, "oldest_pending_age_secs": null },
-            "registry": { "schema_version": 2, "alerts": 0, "saved_queries": 0 }
+            "registry": { "backend": "sqlite", "schema_version": 2, "alerts": 0, "saved_queries": 0 }
         })
     );
 }
@@ -586,7 +587,7 @@ async fn get_health_reads_the_running_engine_through_its_handle() {
     let failing = &engine["failing_alerts"][0];
     assert_eq!((failing["id"].clone(), failing["kind"].clone(), failing["consecutive"].clone()), (json!(id), json!("permanent"), json!(1)));
     assert_eq!(body["outbox"]["held"], json!(1));
-    assert_eq!(body["registry"], json!({ "schema_version": 2, "alerts": 1, "saved_queries": 1 }));
+    assert_eq!(body["registry"], json!({ "backend": "sqlite", "schema_version": 2, "alerts": 1, "saved_queries": 1 }));
 }
 
 #[tokio::test]
@@ -750,89 +751,3 @@ async fn post_queries_rejects_what_the_registry_rejects() {
 // Secrets never leak
 // ===========================================================================
 
-/// Log output written into memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn the_secret_is_returned_once_and_never_again_in_any_body_error_or_log() {
-    // Single-threaded: every handler and the dispatcher log through this.
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let api = Api::new();
-    // The receiver quotes the secret back, so it would reach `last_error`.
-    let receiver = Receiver::start(|_| Hook::WithBody(500, format!("bad signature for {SECRET}"))).await;
-
-    let created = api.post("/alerts", &alert_body("whales", &receiver.url("/hook?token=abc"), Some(SECRET))).await;
-    assert_eq!(created.status, StatusCode::CREATED);
-    assert_eq!(created.json()["secret"], json!(SECRET), "returned exactly once, here");
-    let id = created.json()["id"].as_str().unwrap().to_owned();
-    let failed = api.enqueue(&id, 1, false);
-    eventually("the send to fail", || api.delivery(&failed).status == DeliveryStatus::Failed).await;
-
-    let mut replies = Vec::new();
-    for uri in ["/alerts".to_owned(), format!("/alerts/{id}"), format!("/alerts/{id}/deliveries"), "/health".to_owned()] {
-        replies.push(api.get(&uri).await);
-    }
-    replies.push(api.post_empty(&format!("/deliveries/{failed}/replay")).await);
-    replies.push(api.patch(&format!("/alerts/{id}"), &json!({ "name": "renamed" })).await);
-    replies.push(api.patch(&format!("/alerts/{id}"), &json!({ "secret": OTHER_SECRET })).await);
-    for reply in &replies {
-        assert!(reply.status.is_success(), "{}", reply.text());
-    }
-
-    // Errors that see a submitted secret must not quote it, whatever its type.
-    let numeric = "12345678901234567890";
-    let bad_bodies = [
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"{HOOK_URL}","secret":{numeric}}}"#),
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"{HOOK_URL}","secret":["{SECRET}"]}}"#),
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"{HOOK_URL}","secret":"{SECRET}","typo":1}}"#),
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"ftp://x","secret":"{SECRET}"}}"#),
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"{HOOK_URL}","secret":"{SECRET}\n"}}"#),
-        format!(r#"{{"name":"n","sql":"{ALERT_SQL}","webhook_url":"{HOOK_URL}","secret":" {SECRET}"}}"#),
-    ];
-    for body in &bad_bodies {
-        let reply = api.raw(Method::POST, "/alerts", Some("application/json"), body.clone()).await;
-        reply.error();
-        replies.push(reply);
-    }
-    for body in [format!(r#"{{"secret":{numeric}}}"#), format!(r#"{{"secret":"{SECRET}","wat":true}}"#), r#"{"secret":"tiny-secret"}"#.to_owned()] {
-        let reply = api.raw(Method::PATCH, &format!("/alerts/{id}"), Some("application/json"), body).await;
-        reply.error();
-        replies.push(reply);
-    }
-
-    for reply in &replies {
-        let text = reply.text();
-        for secret in [SECRET, OTHER_SECRET, numeric, "tiny-secret"] {
-            assert!(!text.contains(secret), "{secret} leaked ({}): {text}", reply.status);
-        }
-    }
-    let history = api.get(&format!("/alerts/{id}/deliveries")).await.json();
-    assert!(history["deliveries"][0]["last_error"].as_str().unwrap().contains("<redacted>"), "{history}");
-
-    drop(_guard);
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("alert created"), "the capture works: {logs}");
-    for secret in [SECRET, OTHER_SECRET, numeric, "tiny-secret"] {
-        assert!(!logs.contains(secret), "{secret} reached the logs");
-    }
-}

@@ -15,10 +15,12 @@ mod webhook_support;
 
 use std::time::Duration;
 
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::outbox::MAX_ERROR_LEN;
 use forge::{
     DeliveryStatus, Enqueued, ForgeError, HEADER_ATTEMPT, HEADER_DELIVERY_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP,
-    NewDelivery, Registry, USER_AGENT_VALUE,
+    NewDelivery, USER_AGENT_VALUE,
 };
 use webhook_support::*;
 
@@ -276,14 +278,7 @@ async fn re_enqueueing_a_range_is_a_duplicate_not_a_second_send() {
         payload: r#"{"v":2}"#.into(),
         release_after_slot: None,
     };
-    let enqueued = h
-        .registry
-        .db()
-        .transaction("refire", |tx| {
-            Registry::advance_progress(tx, &alert, 7)?;
-            h.service.enqueue(tx, &again)
-        })
-        .unwrap();
+    let enqueued = h.service.fire_alert(&alert, 7, &again).unwrap();
     assert_eq!(enqueued, Enqueued::Duplicate { delivery_id: id.clone() });
     h.service.wake();
     idle(150).await;

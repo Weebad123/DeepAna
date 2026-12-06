@@ -8,6 +8,8 @@ edition = "2024"
 lens = { path = "../lens" }
 forge = { path = "../forge" }
 oracle = { path = "../oracle" }
+# `deepana backfill` runs PRISM's backfill on the data directory.
+prism = { path = "../prism" }
 # The COMMONS panel runs `commons verify` in-process.
 commons = { path = "../commons" }
 # One HTTP server: the dashboard, the nested service routers and the SSE
@@ -28,8 +30,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # The end-to-end test writes real Parquet into <DIR> with PRISM's writer,
-# and checks the layout against PRISM's own file names.
-prism = { path = "../prism" }
+# and checks the layout against PRISM's own file names (`prism` is a
+# dependency above).
 # The drill-down test writes real 32-byte addresses and 64-byte signatures.
 bs58.workspace = true
 tempfile.workspace = true

@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alerts_support::*;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{EngineSettings, LensCallError, Pass};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;

@@ -8,7 +8,7 @@
 //!
 //! It is the one place the other modules meet: events come from the
 //! [`ChangelogReader`], visibility and rows from LENS ([`LensApi`]),
-//! progress from the [`Registry`], and deliveries go to the
+//! progress from the [`RegistryStore`], and deliveries go to the
 //! [`WebhookService`].
 //!
 //! # Progress is a slot, the change log a wake-up
@@ -48,7 +48,7 @@
 //!    (reading the change log, listing alerts, committing); sleep
 //!    [`EngineSettings::poll_interval`] when there was nothing to do.
 //!
-//! The target is kept in the registry too ([`Registry::raise_engine_target`]),
+//! The target is kept in the registry too ([`RegistryStore::raise_engine_target`]),
 //! so after a restart one pass brings every alert that was behind it up to
 //! it, without waiting for PRISM's next event. Baselines are the exception:
 //! they need a `max_slot` from a gate in this process.
@@ -99,6 +99,35 @@
 //! it is. Changing the alert's SQL clears its failure at once. A success
 //! clears it too. An alert deleted mid-pass is dropped silently.
 //!
+//! # Several instances
+//!
+//! On PostgreSQL several FORGE instances may run against one database, each
+//! with an engine. Only one evaluates: the holder of the `alert_engine`
+//! lease ([`AlertEngine::with_leadership`]). The others are on standby
+//! ([`Pass::Standby`]): they poll nothing, read no checkpoint and write
+//! nothing, and only wait for the lease.
+//!
+//! * **Promotion.** An engine that finds it holds the lease first reads the
+//!   shared checkpoint and the stored target, exactly as a restart would,
+//!   and carries on from where the previous leader committed. Whatever that
+//!   leader had read but not committed is read again; the slot comparisons
+//!   and the outbox's one-row-per-range rule make that harmless.
+//! * **Every write is fenced.** Progress, the delivery that goes with it,
+//!   the stored target and the checkpoint are each written in a transaction
+//!   that first checks, in the database and by the database's clock, that
+//!   this instance still holds the lease
+//!   ([`RegistryStore::advance_progress_fenced`],
+//!   [`WebhookService::fire_alert_fenced`], ...). A leader that was frozen
+//!   past its lease and wakes up mid-pass gets
+//!   [`RegistryError::LeaseLost`] on its next write, commits nothing, and
+//!   goes back to standby. Being leader in memory is never enough.
+//! * **The checkpoint and the target it covers commit together.** The
+//!   batch's checkpoint and the engine target are one transaction, so a
+//!   successor never resumes after events whose target was not stored.
+//!
+//! Without leadership (SQLite) none of this applies and the engine behaves
+//! as it always has.
+//!
 //! # Status
 //!
 //! [`AlertEngine::run`] borrows the engine for as long as it runs, so the
@@ -131,9 +160,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::changelog_reader::{ChangelogReader, EventRecord, ReadEvent};
+use crate::coordination::Coordinator;
+use crate::storage::lease::LeaseClaim;
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
 use crate::lens_client::{LensApi, Visibility};
-use crate::registry::{Alert, Registry, RegistryError, unix_now};
+use crate::registry::{Alert, RegistryError, RegistryStore, unix_now};
 use crate::webhook::{Enqueued, NewDelivery, WebhookService};
 
 /// Events read per pass.
@@ -261,6 +292,11 @@ pub struct EngineStatus {
     pub failing_alerts: Vec<FailingAlert>,
     /// Change log bytes not read yet, at the last poll.
     pub changelog_bytes_behind: u64,
+    /// With several instances (PostgreSQL): whether this one holds the
+    /// engine's lease and evaluates alerts. Absent when the engine runs
+    /// without leadership (SQLite), where it always evaluates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader: Option<bool>,
 }
 
 /// An alert whose last attempt failed.
@@ -294,6 +330,10 @@ pub enum Pass {
     /// Shutdown was requested mid-pass. Nothing of the batch was committed
     /// to the change log.
     Interrupted,
+    /// This instance does not hold the engine's lease (or lost it mid-pass,
+    /// in which case nothing more was committed). Another instance
+    /// evaluates; this one waits.
+    Standby,
 }
 
 // ---------------------------------------------------------------------------
@@ -302,12 +342,22 @@ pub enum Pass {
 
 /// The alert loop. See the [module docs](self).
 pub struct AlertEngine {
-    registry: Arc<Registry>,
+    registry: Arc<dyn RegistryStore>,
     reader: Arc<Mutex<ChangelogReader>>,
     lens: Arc<dyn LensApi>,
     webhook: Arc<WebhookService>,
     settings: EngineSettings,
     state: Arc<Mutex<State>>,
+    /// `None`: this engine is the only one and always evaluates.
+    leadership: Option<Leadership>,
+}
+
+/// What makes an engine one of several: the coordinator that holds (or
+/// waits for) `lease`.
+#[derive(Debug, Clone)]
+struct Leadership {
+    coordinator: Coordinator,
+    lease: String,
 }
 
 /// A cloneable, read-only view of a running [`AlertEngine`]. See the
@@ -339,6 +389,8 @@ struct State {
     /// A pass is due even without events: set at start when a target was
     /// stored, so alerts left behind it by the last run catch up.
     catch_up: bool,
+    /// With leadership: this engine has been promoted and not demoted.
+    leading: bool,
 }
 
 /// What the gate has established so far.
@@ -372,19 +424,24 @@ enum AlertPass {
     Failed,
     Gone,
     Interrupted,
+    /// The lease was lost mid-alert.
+    Demoted,
 }
 
 /// Why a registry write for an alert failed.
 enum WriteError {
     /// The alert no longer exists.
     Gone,
+    /// The database refused the write: this instance no longer holds the
+    /// engine's lease.
+    LeaseLost,
     Failed { kind: FailureKind, message: String },
 }
 
 impl AlertEngine {
     /// An engine with [`EngineSettings::from_config`].
     pub fn new(
-        registry: Arc<Registry>,
+        registry: Arc<dyn RegistryStore>,
         reader: ChangelogReader,
         lens: Arc<dyn LensApi>,
         webhook: Arc<WebhookService>,
@@ -395,7 +452,7 @@ impl AlertEngine {
 
     /// [`Self::new`] with explicit settings. Loads the stored target.
     pub fn with_settings(
-        registry: Arc<Registry>,
+        registry: Arc<dyn RegistryStore>,
         reader: ChangelogReader,
         lens: Arc<dyn LensApi>,
         webhook: Arc<WebhookService>,
@@ -415,7 +472,115 @@ impl AlertEngine {
             webhook,
             settings,
             state: Arc::new(Mutex::new(state)),
+            leadership: None,
         })
+    }
+
+    /// Make this engine one of several on one database: it evaluates only
+    /// while `coordinator` holds `lease`, and fences every write with it.
+    /// See the [module docs](self#several-instances). `coordinator` must
+    /// want `lease`.
+    ///
+    /// The engine starts on standby whatever was loaded at construction;
+    /// the checkpoint and the target are read when it is promoted.
+    pub fn with_leadership(mut self, coordinator: Coordinator, lease: impl Into<String>) -> Self {
+        let lease = lease.into();
+        coordinator.want(&lease);
+        {
+            let mut state = lock_state(&self.state);
+            state.gate = None;
+            state.catch_up = false;
+            state.leading = false;
+            state.status.target_slot = None;
+            state.status.leader = Some(false);
+        }
+        self.leadership = Some(Leadership { coordinator, lease });
+        self
+    }
+
+    /// Whether this engine evaluates alerts right now: always without
+    /// leadership, otherwise while it is the promoted leader.
+    pub fn is_leader(&self) -> bool {
+        self.leadership.is_none() || self.state().leading
+    }
+
+    /// The engine's lease as this instance claims it, for fenced writes.
+    fn lease(&self) -> Option<LeaseClaim> {
+        self.leadership.as_ref().map(|l| l.coordinator.claim(&l.lease))
+    }
+
+    /// Reconcile with the coordinator; `true` when this engine may run a
+    /// pass.
+    async fn ensure_leader(&self) -> bool {
+        let Some(leadership) = &self.leadership else {
+            return true;
+        };
+        let holds = leadership.coordinator.holds(&leadership.lease);
+        let leading = self.state().leading;
+        match (holds, leading) {
+            (true, true) => true,
+            (false, false) => false,
+            (false, true) => {
+                self.demote();
+                false
+            }
+            (true, false) => self.promote().await,
+        }
+    }
+
+    /// Become the evaluating engine: resume from the shared checkpoint and
+    /// the stored target, as a restart does.
+    async fn promote(&self) -> bool {
+        let (reader, registry) = (self.reader.clone(), self.registry.clone());
+        let loaded = blocking(move || {
+            lock(&reader).reload()?;
+            registry.engine_target()
+        })
+        .await;
+        let target = match loaded {
+            Ok(target) => target,
+            Err(err) => {
+                if is_lease_lost(&err) {
+                    self.stand_down();
+                } else {
+                    warn!(error = %err, "cannot take over the alert engine yet; retrying");
+                }
+                return false;
+            }
+        };
+        {
+            let mut state = self.state();
+            state.gate = target.map(|target| Gate { target, max_slot: None });
+            state.status.target_slot = target;
+            state.catch_up = target.is_some();
+            state.failures.clear();
+            state.leading = true;
+            state.status.leader = Some(true);
+        }
+        info!(target_slot = target, "this instance now leads the alert engine");
+        let committed_final = self.lock_reader().highest_final_slot();
+        self.release(committed_final).await;
+        true
+    }
+
+    fn demote(&self) {
+        let mut state = self.state();
+        if state.leading {
+            state.leading = false;
+            state.status.leader = Some(false);
+            drop(state);
+            self.rewind();
+            info!("this instance no longer leads the alert engine");
+        }
+    }
+
+    /// The database said the lease is gone: tell the coordinator and stop
+    /// leading.
+    fn stand_down(&self) {
+        if let Some(leadership) = &self.leadership {
+            leadership.coordinator.mark_lost(&leadership.lease);
+        }
+        self.demote();
     }
 
     pub const fn settings(&self) -> &EngineSettings {
@@ -436,8 +601,13 @@ impl AlertEngine {
     /// the committed change log has already finalized first, in case the
     /// last run stopped between the two.
     pub async fn run(&self, cancel: CancellationToken) {
-        let committed_final = self.lock_reader().highest_final_slot();
-        self.release(committed_final).await;
+        // With leadership the reader is not positioned yet; promotion does
+        // this release.
+        if self.leadership.is_none() {
+            let committed_final = self.lock_reader().highest_final_slot();
+            self.release(committed_final).await;
+        }
+        let mut changes = self.leadership.as_ref().map(|l| l.coordinator.changes());
         info!(
             poll_interval_ms = self.settings.poll_interval.as_millis() as u64,
             batch_size = self.settings.batch_size,
@@ -459,6 +629,23 @@ impl AlertEngine {
                     Some(self.settings.retry_delay(failures))
                 }
                 Pass::Interrupted => break,
+                Pass::Standby => {
+                    failures = 0;
+                    // Until the lease changes hands, or a poll interval.
+                    let changed = async {
+                        match changes.as_mut() {
+                            Some(changes) => drop(changes.changed().await),
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break,
+                        () = changed => {}
+                        () = tokio::time::sleep(self.settings.poll_interval) => {}
+                    }
+                    None
+                }
             };
             if let Some(pause) = pause {
                 tokio::select! {
@@ -477,10 +664,18 @@ impl AlertEngine {
         if cancel.is_cancelled() {
             return Pass::Interrupted;
         }
+        if !self.ensure_leader().await {
+            return Pass::Standby;
+        }
+        let lease = self.lease();
 
         // 1. Poll.
         let batch = match self.poll().await {
             Ok(batch) => batch,
+            Err(err) if is_lease_lost(&err) => {
+                self.stand_down();
+                return Pass::Standby;
+            }
             Err(err) => {
                 warn!(error = %err, "cannot read the change log");
                 self.rewind();
@@ -506,9 +701,20 @@ impl AlertEngine {
                 Visibility::Visible { max_slot } => {
                     self.adopt(target, max_slot);
                     let registry = self.registry.clone();
-                    if let Err(err) = blocking(move || registry.raise_engine_target(target)).await {
+                    let claim = lease.clone();
+                    let raised = blocking(move || match &claim {
+                        Some(claim) => registry.raise_engine_target_fenced(claim, target),
+                        None => registry.raise_engine_target(target),
+                    })
+                    .await;
+                    match raised {
+                        Ok(()) => {}
+                        Err(err) if is_lease_lost(&err) => {
+                            self.stand_down();
+                            return Pass::Standby;
+                        }
                         // Only a restart's catch-up depends on it.
-                        warn!(target, error = %err, "cannot store the engine target");
+                        Err(err) => warn!(target, error = %err, "cannot store the engine target"),
                     }
                 }
                 Visibility::TimedOut { last_seen, last_error } => {
@@ -546,9 +752,16 @@ impl AlertEngine {
                 if self.backing_off(alert) {
                     continue;
                 }
-                if self.process(alert, gate, cancel).await == AlertPass::Interrupted {
-                    self.rewind();
-                    return Pass::Interrupted;
+                match self.process(alert, gate, cancel).await {
+                    AlertPass::Interrupted => {
+                        self.rewind();
+                        return Pass::Interrupted;
+                    }
+                    AlertPass::Demoted => {
+                        self.stand_down();
+                        return Pass::Standby;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -562,10 +775,17 @@ impl AlertEngine {
             return Pass::Retried;
         };
         let reader = self.reader.clone();
-        match blocking(move || lock(&reader).commit(&last)).await {
+        // With a shared checkpoint, the target these events brought about
+        // commits with it.
+        let covered = lease.as_ref().and_then(|_| self.gate()).map(|gate| gate.target);
+        match blocking(move || lock(&reader).commit_with_target(&last, covered)).await {
             Ok(()) => {
                 self.state().status.events_processed += batch.len() as u64;
                 Pass::Committed { events: batch.len() }
+            }
+            Err(err) if is_lease_lost(&err) => {
+                self.stand_down();
+                Pass::Standby
             }
             Err(err) => {
                 warn!(error = %err, "cannot commit the change log checkpoint; batch rewound");
@@ -675,27 +895,25 @@ impl AlertEngine {
     }
 
     /// Advance `alert` to `to_slot` and, with a payload, enqueue its
-    /// delivery, in one transaction; wake the dispatcher once it committed.
+    /// delivery, in one transaction ([`WebhookService::fire_alert`]); wake
+    /// the dispatcher once it committed. Without a payload only the progress
+    /// moves ([`RegistryStore::advance_progress`]).
     async fn write(&self, alert: &Alert, to_slot: u64, payload: Option<String>) -> Result<(), WriteError> {
         let registry = self.registry.clone();
         let webhook = self.webhook.clone();
         let alert_id = alert.id.clone();
         let release_after_slot = alert.wait_for_final.then_some(to_slot);
-        let written = blocking(move || {
-            registry.db().transaction("evaluate alert", |tx| {
-                Registry::advance_progress(tx, &alert_id, to_slot)?;
-                payload
-                    .map(|payload| {
-                        let delivery = NewDelivery {
-                            alert_id: alert_id.clone(),
-                            to_slot,
-                            payload,
-                            release_after_slot,
-                        };
-                        webhook.enqueue(tx, &delivery)
-                    })
-                    .transpose()
-            })
+        let lease = self.lease();
+        let written = blocking(move || match (payload, &lease) {
+            (Some(payload), lease) => {
+                let delivery = NewDelivery { alert_id: alert_id.clone(), to_slot, payload, release_after_slot };
+                match lease {
+                    Some(lease) => webhook.fire_alert_fenced(lease, &alert_id, to_slot, &delivery).map(Some),
+                    None => webhook.fire_alert(&alert_id, to_slot, &delivery).map(Some),
+                }
+            }
+            (None, Some(lease)) => registry.advance_progress_fenced(lease, &alert_id, to_slot).map(|()| None),
+            (None, None) => registry.advance_progress(&alert_id, to_slot).map(|()| None),
         })
         .await;
         match written {
@@ -704,14 +922,16 @@ impl AlertEngine {
                 Ok(())
             }
             Ok(Some(Enqueued::Duplicate { delivery_id })) => {
-                // Only possible when an alert's progress was reset below a
-                // range it had already fired.
+                // The range already has its delivery: its progress was reset
+                // below a range it had already fired, or the range was fired
+                // before (a re-fire changes nothing).
                 warn!(alert_id = %alert.id, to_slot, delivery_id, "a delivery for this range already exists");
                 Ok(())
             }
             Ok(None) => Ok(()),
             Err(err) => Err(match err.as_registry_error() {
                 Some(RegistryError::NotFound { .. }) => WriteError::Gone,
+                Some(RegistryError::LeaseLost { .. }) => WriteError::LeaseLost,
                 Some(RegistryError::Invalid { .. }) => WriteError::Failed {
                     kind: FailureKind::Permanent,
                     message: err.to_string(),
@@ -732,6 +952,7 @@ impl AlertEngine {
                 self.state().failures.remove(&alert.id);
                 AlertPass::Gone
             }
+            WriteError::LeaseLost => AlertPass::Demoted,
             WriteError::Failed { kind, message } => {
                 self.failed(alert, kind, message, false, from, to);
                 AlertPass::Failed
@@ -879,6 +1100,10 @@ impl std::fmt::Debug for AlertEngine {
 // ---------------------------------------------------------------------------
 
 /// The batch's target: its highest `New` slot.
+fn is_lease_lost(err: &ForgeError) -> bool {
+    matches!(err.as_registry_error(), Some(RegistryError::LeaseLost { .. }))
+}
+
 fn fold<'a>(events: impl IntoIterator<Item = &'a EventRecord>) -> Option<u64> {
     events
         .into_iter()

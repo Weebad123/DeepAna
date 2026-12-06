@@ -13,7 +13,7 @@
 //!   "engine": { "events_processed": 120, "evaluations": 40, "matches": 3,
 //!               "transient_failures": 0, "permanent_failures": 0, "failing_alerts": [] },
 //!   "outbox": { "held": 0, "pending": 0, "delivered": 3, "failed": 0, "oldest_pending_age_secs": null },
-//!   "registry": { "schema_version": 2, "alerts": 2, "saved_queries": 1 }
+//!   "registry": { "backend": "sqlite", "schema_version": 2, "alerts": 2, "saved_queries": 1 }
 //! }
 //! ```
 //!
@@ -56,7 +56,10 @@ use super::{AppState, blocking};
 use crate::alerts::{EngineStatus, FailingAlert};
 use crate::lens_client::{LensCallError, LensHealth, LensHealthStatus};
 use crate::metrics;
+use crate::coordination::LeaseStatus;
 use crate::registry::RegistryStats;
+use crate::registry::postgres_registry::ALERT_ENGINE_LEASE;
+use crate::storage::pg::PoolState;
 use crate::webhook::OutboxDepth;
 
 /// How long LENS's `/health` may take before LENS counts as unreachable.
@@ -88,6 +91,34 @@ pub struct HealthResponse {
     pub outbox: Option<OutboxSection>,
     /// `null` when the registry could not be read.
     pub registry: Option<RegistryStats>,
+    /// This instance among the others on the same database. Present only
+    /// when several instances may share it (PostgreSQL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<CoordinationSection>,
+}
+
+/// This instance's identity, leases and connection pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinationSection {
+    pub instance_id: String,
+    pub lease_ttl_ms: u64,
+    pub heartbeat_interval_ms: u64,
+    /// Whether the last heartbeat reached the database.
+    pub heartbeat_ok: bool,
+    /// Every lease this instance wants: whether it holds it, and for how
+    /// long it has.
+    pub leases: Vec<LeaseStatus>,
+    /// Whether this instance evaluates alerts (holds `alert_engine`).
+    pub engine_leader: bool,
+    /// Instances with a recent heartbeat, this one included; `null` when
+    /// the table could not be read.
+    pub live_instances: Option<u64>,
+    pub lease_takeovers: u64,
+    /// Outbox claims that lost to another instance.
+    pub claim_conflicts: u64,
+    /// Outcomes reported after their delivery had moved on.
+    pub stale_outcomes: u64,
+    pub pool: Option<PoolState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +217,9 @@ pub struct HealthProbes {
     pub lens: Result<LensHealth, LensCallError>,
     pub outbox: Result<OutboxSection, String>,
     pub registry: Result<RegistryStats, String>,
+    /// Instances with a recent heartbeat; `None` without a coordinator, or
+    /// when the table could not be read.
+    pub live_instances: Option<u64>,
 }
 
 /// Handler for `GET /health`: fresh probes, kept for `/metrics`.
@@ -217,8 +251,15 @@ pub async fn probe(state: &AppState) -> HealthProbes {
         let registry = state.registry.clone();
         blocking(move || registry.stats())
     };
-    let (lens, outbox, registry) = tokio::join!(lens, outbox, registry);
+    let instances = async {
+        let coordinator = state.coordinator.clone()?;
+        let dead_after = coordinator.settings().dead_after();
+        let rows = tokio::task::spawn_blocking(move || coordinator.store().instances(dead_after)).await.ok()?.ok()?;
+        Some(rows.iter().filter(|row| row.alive).count() as u64)
+    };
+    let (lens, outbox, registry, live_instances) = tokio::join!(lens, outbox, registry, instances);
     HealthProbes {
+        live_instances,
         lens,
         outbox: outbox.map(OutboxSection::from).map_err(|err| err.body.error),
         registry: registry.map_err(|err| err.body.error),
@@ -228,10 +269,35 @@ pub async fn probe(state: &AppState) -> HealthProbes {
 /// The response for `probes` and the engine's status as of now. Reads
 /// nothing outside FORGE's memory.
 pub fn assemble(state: &AppState, probes: &HealthProbes) -> HealthResponse {
-    let HealthProbes { lens, outbox, registry } = probes.clone();
+    let HealthProbes { lens, outbox, registry, live_instances } = probes.clone();
     let engine = state.engine.status();
-    let (status, reasons) = compute_status(&lens, &engine, outbox.as_ref(), registry.as_ref());
+    let (mut status, mut reasons) = compute_status(&lens, &engine, outbox.as_ref(), registry.as_ref());
+    let coordination = state.coordinator.as_ref().map(|coordinator| {
+        let own = coordinator.status();
+        CoordinationSection {
+            instance_id: own.instance_id,
+            lease_ttl_ms: own.lease_ttl_ms,
+            heartbeat_interval_ms: own.heartbeat_interval_ms,
+            heartbeat_ok: own.heartbeat_ok,
+            engine_leader: own.leases.iter().any(|lease| lease.name == ALERT_ENGINE_LEASE && lease.held),
+            leases: own.leases,
+            live_instances,
+            lease_takeovers: own.lease_takeovers,
+            claim_conflicts: state.webhook.outbox().claim_conflicts(),
+            stale_outcomes: state.webhook.stale_outcomes(),
+            pool: state.registry.pool_state(),
+        }
+    });
+    // A standby instance is healthy. One whose heartbeat fails cannot keep
+    // or take a lease.
+    if coordination.as_ref().is_some_and(|c| !c.heartbeat_ok) {
+        reasons.push("this instance's heartbeat is not reaching the database".to_owned());
+        if status == HealthStatus::Healthy {
+            status = HealthStatus::Degraded;
+        }
+    }
     HealthResponse {
+        coordination,
         status,
         reasons,
         uptime_secs: uptime_secs(state.start_time),
@@ -307,6 +373,47 @@ pub fn render_metrics(state: &AppState) -> String {
         if let Some(registry) = &health.registry {
             metrics::gauge(o, "forge_registry_alerts", "Alerts in the registry.", registry.alerts);
             metrics::gauge(o, "forge_registry_saved_queries", "Saved queries in the registry.", registry.saved_queries);
+        }
+    }
+
+    if let Some(coordinator) = &state.coordinator {
+        let own = coordinator.status();
+        let name = "forge_lease_held";
+        metrics::header(o, name, "gauge", "1 if this instance holds the lease.");
+        for lease in &own.leases {
+            metrics::sample(o, name, &[("name", lease.name.as_str())], u64::from(lease.held));
+        }
+        let name = "forge_lease_age_seconds";
+        metrics::header(o, name, "gauge", "How long this instance has held the lease.");
+        for lease in &own.leases {
+            if let Some(ms) = lease.age_ms {
+                metrics::sample_millis_as_seconds(o, name, &[("name", lease.name.as_str())], ms);
+            }
+        }
+        metrics::counter(
+            o,
+            "forge_lease_takeovers_total",
+            "Leases this instance took over from another instance.",
+            own.lease_takeovers,
+        );
+        metrics::counter(
+            o,
+            "forge_claim_conflicts_total",
+            "Outbox claims that lost to another instance.",
+            state.webhook.outbox().claim_conflicts(),
+        );
+        metrics::counter(
+            o,
+            "forge_stale_outcomes_total",
+            "Delivery outcomes reported after the delivery had moved on.",
+            state.webhook.stale_outcomes(),
+        );
+        if let Some(pool) = state.registry.pool_state() {
+            let name = "forge_pool_connections";
+            metrics::header(o, name, "gauge", "PostgreSQL pool connections, by state.");
+            metrics::sample(o, name, &[("state", "idle")], u64::from(pool.idle));
+            metrics::sample(o, name, &[("state", "in_use")], u64::from(pool.connections.saturating_sub(pool.idle)));
+            metrics::sample(o, name, &[("state", "max")], u64::from(pool.max_size));
         }
     }
 
@@ -396,7 +503,7 @@ mod tests {
         OutboxSection { held: 0, pending: 1, delivered: 0, failed: 9, oldest_pending_age_secs: oldest }
     }
 
-    const STATS: RegistryStats = RegistryStats { schema_version: 2, alerts: 1, saved_queries: 0 };
+    const STATS: RegistryStats = RegistryStats { backend: crate::storage::StorageBackend::Sqlite, schema_version: 2, alerts: 1, saved_queries: 0 };
 
     fn verdict(
         lens: Result<LensHealth, LensCallError>,

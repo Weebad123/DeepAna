@@ -45,6 +45,16 @@
 //! means the file is not the one the checkpoint describes: the reader counts
 //! a reset, saves a checkpoint at the start of the file, and reads the file
 //! again from the beginning. The highest committed `Final` slot is kept.
+//!
+//! # Several instances
+//!
+//! With a shared checkpoint (PostgreSQL), every FORGE instance has a reader
+//! on the same file (a shared, read-only mount), but only the alert
+//! engine's leader uses it. A reader is opened with
+//! [`ChangelogReader::open_deferred`], which touches neither the checkpoint
+//! nor the file, and positioned with [`ChangelogReader::reload`] when its
+//! instance becomes leader: that reads the checkpoint the previous leader
+//! committed and resumes right after it.
 
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -58,7 +68,9 @@ use crate::config::{ForgeConfig, ForgeError, ForgeResult};
 
 pub mod checkpoint;
 
-pub use checkpoint::{CHECKPOINT_FILE_NAME, CHECKPOINT_TEMP_SUFFIX, Checkpoint, CheckpointStore};
+pub use checkpoint::{
+    CHECKPOINT_FILE_NAME, CHECKPOINT_TEMP_SUFFIX, Checkpoint, CheckpointBackend, CheckpointStore, SHARED_CHECKPOINT_LABEL,
+};
 use checkpoint::unix_now;
 
 // ---------------------------------------------------------------------------
@@ -213,21 +225,56 @@ impl ChangelogReader {
                 "the checkpoint file cannot be the change log itself",
             ));
         }
-        let committed = store.load()?.unwrap_or_default();
-        let mut reader = Self {
+        let mut reader = Self::unpositioned(path, store);
+        reader.position()?;
+        Ok(reader)
+    }
+
+    /// A reader on `path` that has read neither the checkpoint nor the
+    /// file: it sits at the start, and must be positioned with
+    /// [`Self::reload`] before it is polled. For an instance that is not
+    /// (yet) the one allowed to read the shared checkpoint.
+    pub fn open_deferred(path: impl Into<PathBuf>, store: CheckpointStore) -> Self {
+        Self::unpositioned(path.into(), store)
+    }
+
+    /// Read the checkpoint again and position the reader right after it,
+    /// dropping everything read but not committed. Events read before this
+    /// call can no longer be committed. What a new leader does first.
+    pub fn reload(&mut self) -> ForgeResult<()> {
+        self.epoch += 1;
+        self.position()
+    }
+
+    fn unpositioned(path: PathBuf, store: CheckpointStore) -> Self {
+        Self {
             path,
             store,
-            read_offset: committed.byte_offset,
-            last_yielded_id: committed.last_id,
-            highest_final_slot: committed.highest_final_slot,
-            committed,
+            read_offset: 0,
+            last_yielded_id: 0,
+            highest_final_slot: 0,
+            committed: Checkpoint::default(),
             stats: ReaderStats::default(),
             file: None,
             identity: None,
             fingerprint: None,
             epoch: 0,
             pending_finals: Vec::new(),
-        };
+        }
+    }
+
+    /// Load the checkpoint and attach to the file.
+    fn position(&mut self) -> ForgeResult<()> {
+        let committed = self.store.load()?.unwrap_or_default();
+        self.read_offset = committed.byte_offset;
+        self.last_yielded_id = committed.last_id;
+        self.highest_final_slot = committed.highest_final_slot;
+        self.committed = committed;
+        self.file = None;
+        self.identity = None;
+        self.fingerprint = None;
+        self.pending_finals.clear();
+        let reader = self;
         reader.attach()?;
         info!(
             path = %reader.path.display(),
@@ -236,7 +283,7 @@ impl ChangelogReader {
             byte_offset = reader.committed.byte_offset,
             "change log reader positioned"
         );
-        Ok(reader)
+        Ok(())
     }
 
     /// Up to `max` complete events written since the last poll, in file
@@ -262,6 +309,13 @@ impl ChangelogReader {
     /// past the read position (it was rewound over and not read again), or
     /// when the checkpoint cannot be saved.
     pub fn commit(&mut self, event: &ReadEvent) -> ForgeResult<()> {
+        self.commit_with_target(event, None)
+    }
+
+    /// [`Self::commit`], storing `engine_target` (the engine progress the
+    /// committed events brought about) in the checkpoint's transaction when
+    /// the checkpoint is shared; see [`CheckpointStore::save_with_target`].
+    pub fn commit_with_target(&mut self, event: &ReadEvent, engine_target: Option<u64>) -> ForgeResult<()> {
         if event.epoch != self.epoch {
             return Err(self.error(format!(
                 "event {} was read before the change log was reset and cannot be committed",
@@ -294,7 +348,7 @@ impl ChangelogReader {
             highest_final_slot,
             updated_at: unix_now(),
         };
-        self.store.save(&checkpoint)?;
+        self.store.save_with_target(&checkpoint, engine_target)?;
         self.pending_finals.retain(|(end, _)| *end > event.end_offset);
         self.committed = checkpoint;
         Ok(())

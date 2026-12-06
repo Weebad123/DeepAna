@@ -17,7 +17,9 @@
 //!                                                            cursor.record_flush
 //! ```
 //!
-//! * **process** follows the chain tip at [`IngestorConfig::commitment`] and
+//! * **process** follows the chain tip at [`IngestorConfig::commitment`],
+//!   which it learns from a [`SlotSource`] (polling the adapter unless
+//!   [`Ingestor::with_slot_source`] says otherwise), and
 //!   hands every slot from the resume point upwards, in order, to the slot
 //!   processor. The processor retries transient fetch failures itself and
 //!   publishes the `Skip` event of a skipped slot; the ingestor then decodes
@@ -34,8 +36,9 @@
 //!
 //! | File        | Holds                                                    |
 //! |-------------|----------------------------------------------------------|
-//! | `mod.rs`    | [`Ingestor`], its config and the Helius setup             |
-//! | [`cursor`]  | [`IngestorCursor`], the persisted resume point            |
+//! | `mod.rs`        | [`Ingestor`], its config and the Helius setup         |
+//! | [`cursor`]      | [`IngestorCursor`], the persisted resume point        |
+//! | [`slot_source`] | [`SlotSource`]: how process learns the tip            |
 //!
 //! A failed flush keeps its rows buffered and is retried at the next
 //! interval; [`IngestorConfig::max_flush_failures`] failures in a row halt
@@ -118,14 +121,23 @@ use crate::types::event::ChangeEvent;
 use crate::types::udm::{DeepAnaSlot, DeepAnaTokenTransfer, DeepAnaTransaction};
 
 pub mod cursor;
+pub mod slot_source;
 
 pub use cursor::{CursorState, IngestorCursor};
+pub use slot_source::{PollingSlotSource, SlotSource};
 /// Re-exported so callers of [`helius_solana_adapter`] need not depend on
 /// the Helius SDK themselves.
 pub use helius::types::Cluster;
 
 /// Environment variable the Helius API key is read from.
 pub const HELIUS_API_KEY_ENV: &str = "HELIUS_API_KEY";
+
+/// Environment variable naming the cluster PRISM ingests; see
+/// [`parse_cluster`] for the values. Unset means [`DEFAULT_CLUSTER`].
+pub const PRISM_CLUSTER_ENV: &str = "PRISM_CLUSTER";
+
+/// The cluster PRISM ingests when [`PRISM_CLUSTER_ENV`] is unset.
+pub const DEFAULT_CLUSTER: Cluster = Cluster::Devnet;
 
 /// Base58 id of the Solana vote program.
 pub const VOTE_PROGRAM_ID: &str = "Vote111111111111111111111111111111111111111";
@@ -246,6 +258,32 @@ pub fn helius_api_key_from_env() -> PrismResult<String> {
         .ok_or_else(|| PrismError::config(HELIUS_API_KEY_ENV, "environment variable is not set"))
 }
 
+/// The cluster named `value`: `devnet`, `mainnet` (or `mainnet-beta`) or
+/// `staked-mainnet` (or `staked-mainnet-beta`), in any case. Anything else
+/// is a [`PrismError::ConfigError`] naming [`PRISM_CLUSTER_ENV`].
+pub fn parse_cluster(value: &str) -> PrismResult<Cluster> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "devnet" => Ok(Cluster::Devnet),
+        "mainnet" | "mainnet-beta" => Ok(Cluster::MainnetBeta),
+        "staked-mainnet" | "staked-mainnet-beta" => Ok(Cluster::StakedMainnetBeta),
+        other => Err(PrismError::config(
+            PRISM_CLUSTER_ENV,
+            format!("{other:?} is not one of devnet, mainnet, mainnet-beta, staked-mainnet, staked-mainnet-beta"),
+        )),
+    }
+}
+
+/// The cluster from [`PRISM_CLUSTER_ENV`], or [`DEFAULT_CLUSTER`] when the
+/// variable is unset. A variable that is set but names no cluster (blank
+/// included) is an error rather than a silent default.
+pub fn cluster_from_env() -> PrismResult<Cluster> {
+    match std::env::var(PRISM_CLUSTER_ENV) {
+        Ok(value) => parse_cluster(&value),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CLUSTER),
+        Err(err) => Err(PrismError::config(PRISM_CLUSTER_ENV, err.to_string())),
+    }
+}
+
 /// PRISM's chain id for a Helius cluster.
 pub const fn helius_chain_id(cluster: &Cluster) -> &'static str {
     match cluster {
@@ -326,6 +364,8 @@ pub struct Ingestor {
     metrics: Arc<Metrics>,
     /// The reconciler acting on this pipeline, once attached.
     reconcile: OnceLock<ReconcileHandle>,
+    /// Where process learns the tip from.
+    slot_source: Arc<dyn SlotSource>,
 }
 
 impl std::fmt::Debug for Ingestor {
@@ -367,7 +407,13 @@ impl Ingestor {
         let mut writer = ParquetWriter::new(&config.data_dir);
         writer.set_metrics(Arc::clone(&metrics));
         let (rewind_tx, rewind_rx) = mpsc::channel(1);
+        let slot_source = Arc::new(PollingSlotSource::new(
+            Arc::clone(&adapter),
+            config.commitment,
+            config.tip_poll_interval,
+        ));
         Ok(Self {
+            slot_source,
             adapter,
             commitment_tracker,
             changelog,
@@ -394,6 +440,16 @@ impl Ingestor {
     #[must_use]
     pub fn with_metadata(mut self, metadata: MetadataHandle) -> Self {
         self.metadata = Some(metadata);
+        self
+    }
+
+    /// Learn about new slots from `source` instead of polling the adapter
+    /// every [`IngestorConfig::tip_poll_interval`]. Slots are still read one
+    /// by one from the resume point, so a source cannot create a gap; see
+    /// [`slot_source`].
+    #[must_use]
+    pub fn with_slot_source(mut self, source: Arc<dyn SlotSource>) -> Self {
+        self.slot_source = source;
         self
     }
 
@@ -651,7 +707,7 @@ impl Ingestor {
         let discard = CancellationToken::new();
         let (tx, rx) = mpsc::channel(self.config.channel_capacity);
         let process = spawn_task(&self.shutdown, process_task(
-            Arc::clone(&self.adapter),
+            Arc::clone(&self.slot_source),
             Arc::clone(&self.processor),
             Arc::clone(&self.decoders),
             Arc::clone(&self.resolver),
@@ -816,7 +872,7 @@ async fn halt_with_tracker(tracker: Arc<CommitmentTracker>, shutdown: Cancellati
 /// decoded and resolved.
 #[allow(clippy::too_many_arguments)]
 async fn process_task(
-    adapter: Arc<dyn ChainAdapter>,
+    source: Arc<dyn SlotSource>,
     processor: Arc<SlotProcessor>,
     decoders: Arc<DecoderRegistry>,
     resolver: Arc<AsyncMutex<AccountResolver>>,
@@ -833,10 +889,10 @@ async fn process_task(
         }
         let tip = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            tip = adapter.get_tip(config.commitment) => tip,
+            tip = source.tip() => tip,
         };
         let tip = match tip {
-            Ok(tip) => tip.slot_or_height,
+            Ok(tip) => tip,
             Err(err) if err.is_retryable() => {
                 warn!(error = %err, "tip unavailable; retrying");
                 metrics.set_last_error(&err.to_string());
@@ -872,8 +928,9 @@ async fn process_task(
         if config.end_slot.is_some_and(|end| next > end) {
             return Ok(());
         }
-        if !pause(&shutdown, config.tip_poll_interval).await {
-            return Ok(());
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = source.wait(tip) => {}
         }
     }
 }
@@ -895,7 +952,18 @@ async fn process_slot(
     slot: u64,
     commitment: Option<CommitmentLevel>,
 ) -> PrismResult<ProcessedSlot> {
-    let mut processed = processor.process_at(slot, commitment).await?;
+    let processed = processor.process_at(slot, commitment).await?;
+    decode_and_resolve(processed, decoders, resolver).await
+}
+
+/// The second half of [`process_slot`], shared with the
+/// [backfill](crate::backfill): a slot with data gets its instructions
+/// decoded and its token transfers resolved; a skipped one is returned as is.
+pub(crate) async fn decode_and_resolve(
+    mut processed: ProcessedSlot,
+    decoders: &DecoderRegistry,
+    resolver: &AsyncMutex<AccountResolver>,
+) -> PrismResult<ProcessedSlot> {
     let Some(udm_slot) = processed.udm_slot.take() else {
         return Ok(processed);
     };

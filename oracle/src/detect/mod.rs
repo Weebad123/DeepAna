@@ -59,6 +59,30 @@
 //! [`RunnerHandle::reset_progress`] for the same detector never overlap: both
 //! hold the detector's lock.
 //!
+//! # Several instances
+//!
+//! On PostgreSQL several ORACLE instances may run against one database,
+//! each with a runner ([`Runner::with_coordinator`]). A detector then takes
+//! its turn only on the instance that holds its lease (`detector/<id>`), in
+//! addition to the in-process turn lock, which still serialises a turn with
+//! a `reset_progress` on the same instance. Different detectors may run on
+//! different instances.
+//!
+//! * An instance that does not hold a detector's lease does not scan for
+//!   it. It reads the detector's stored progress instead, so its status
+//!   (and the digest scheduler's view of coverage, wherever that runs) stay
+//!   current, and reports [`DetectorState::Standby`].
+//! * Every scan commit is fenced: the store checks the lease, by the
+//!   database's clock, inside the commit's transaction
+//!   (`OracleStore::commit_scan_fenced`). An instance frozen past its lease
+//!   that wakes mid-turn commits nothing and goes to standby. The store's
+//!   own judging of each commit against the stored progress is unchanged
+//!   underneath, so even a scan that slipped through would be refused as
+//!   stale or accepted as an exact replay.
+//! * When the holder dies, another instance takes the lease within one TTL
+//!   and resumes from the stored progress, as a restart does.
+//! * A detector disabled on an instance gives its lease up there.
+//!
 //! # Shutdown
 //!
 //! The [`CancellationToken`] is checked between detectors, between chunks,
@@ -76,6 +100,7 @@ pub mod detectors;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use forge::coordination::Coordinator;
 use forge::lens_client::{LensApi, LensResponse};
 use serde::Serialize;
 use serde_json::Value;
@@ -84,7 +109,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{MIN_BASELINE_BUCKETS, OracleConfig, OracleError, OracleResult};
-use crate::store::{AnomalyKind, Store, unix_now_ms};
+use crate::store::postgres_store::detector_lease;
+use crate::store::{AnomalyKind, Store, StoreError, unix_now_ms};
 pub use baseline::{Direction, NoVerdict, ScoreParams, Verdict};
 pub use detectors::{Detector, ScanContext, ScanError, ScanOutput, default_detectors};
 
@@ -188,6 +214,9 @@ pub enum DetectorState {
     Baselined,
     /// Progress is at the newest complete bucket.
     UpToDate,
+    /// Another instance holds this detector's lease and runs it; this one
+    /// only follows its progress. PostgreSQL with several instances only.
+    Standby,
     /// Scanned its chunk budget and has more to do next tick.
     CatchingUp,
     /// LENS has no table to answer from yet.
@@ -243,6 +272,8 @@ struct Shared {
     detect_interval: std::time::Duration,
     slots: Vec<Slot>,
     tick: Mutex<(Option<i64>, Option<Watermark>, Option<String>)>,
+    /// `None`: this runner is the only one and runs every detector.
+    coordinator: Option<Coordinator>,
 }
 
 impl Shared {
@@ -328,9 +359,43 @@ impl Runner {
                 detect_interval: config.detect_interval(),
                 slots,
                 tick: Mutex::new((None, None, None)),
+                coordinator: None,
             }),
             shutdown,
         }
+    }
+
+    /// Make this runner one of several on one database: each detector runs
+    /// here only while `coordinator` holds its lease, and every commit is
+    /// fenced with it. See the [module docs](self#several-instances). Call
+    /// before [`Self::handle`].
+    pub fn with_coordinator(mut self, coordinator: Coordinator) -> Self {
+        let shared = Arc::get_mut(&mut self.shared).expect("with_coordinator is called before any handle is taken");
+        for slot in &shared.slots {
+            coordinator.want(&detector_lease(slot.detector.id()));
+        }
+        shared.coordinator = Some(coordinator);
+        self
+    }
+
+    /// Whether `slot`'s detector may take its turn here. On standby, its
+    /// stored progress is read instead, for the status and the digests.
+    async fn leads(&self, slot: &Slot) -> bool {
+        let Some(coordinator) = &self.shared.coordinator else {
+            return true;
+        };
+        let id = slot.detector.id().to_owned();
+        if coordinator.holds(&detector_lease(&id)) {
+            return true;
+        }
+        let progress = self.store_call(move |store| store.progress(&id)).await;
+        let mut status = lock(&slot.status);
+        if let Ok(progress) = progress {
+            status.progress = progress;
+        }
+        status.state = DetectorState::Standby;
+        status.last_turn_at = Some(unix_now_ms());
+        false
     }
 
     pub fn handle(&self) -> RunnerHandle {
@@ -369,6 +434,23 @@ impl Runner {
     /// schedule; tests call it directly.
     pub async fn run_once(&self) {
         let shared = &self.shared;
+        // With several instances: nothing to ask LENS when no enabled
+        // detector is ours to run. Just follow the others' progress.
+        if let Some(coordinator) = &shared.coordinator {
+            let ours = shared
+                .slots
+                .iter()
+                .any(|slot| lock(&slot.status).enabled && coordinator.holds(&detector_lease(slot.detector.id())));
+            if !ours {
+                for slot in &shared.slots {
+                    if lock(&slot.status).enabled {
+                        let _turn = slot.turn.lock().await;
+                        self.leads(slot).await;
+                    }
+                }
+                return;
+            }
+        }
         let watermark = match self.facts().await {
             None => return, // cancelled
             Some(Ok(Some(watermark))) => watermark,
@@ -395,6 +477,9 @@ impl Runner {
             let _turn = slot.turn.lock().await;
             // `enabled` may have flipped while waiting for the lock.
             if !lock(&slot.status).enabled {
+                continue;
+            }
+            if !self.leads(slot).await {
                 continue;
             }
             self.turn(slot, &watermark).await;
@@ -541,10 +626,14 @@ impl Runner {
     /// Commit a chunk and record it in the status.
     async fn commit(&self, slot: &Slot, anomalies: Vec<crate::store::NewAnomaly>, to: u64) -> Result<(), DetectorState> {
         let id = slot.detector.id().to_owned();
+        let lease = self.shared.coordinator.as_ref().map(|coordinator| coordinator.claim(&detector_lease(&id)));
         let result = self
             .store_call({
                 let id = id.clone();
-                move |store| store.commit_scan(&id, &anomalies, to)
+                move |store| match &lease {
+                    Some(lease) => store.commit_scan_fenced(lease, &id, &anomalies, to),
+                    None => store.commit_scan(&id, &anomalies, to),
+                }
             })
             .await;
         match result {
@@ -556,6 +645,15 @@ impl Runner {
                     info!(detector = %id, bucket = to, inserted = commit.inserted, "anomalies found");
                 }
                 Ok(())
+            }
+            Err(err) if matches!(err.as_store_error(), Some(StoreError::LeaseLost { .. })) => {
+                // The database says another instance runs this detector
+                // now. Nothing was committed; stand by.
+                if let Some(coordinator) = &self.shared.coordinator {
+                    coordinator.mark_lost(&detector_lease(&id));
+                }
+                warn!(detector = %id, bucket = to, "lease lost mid-turn; nothing committed");
+                Err(DetectorState::Standby)
             }
             Err(err) => Err(DetectorState::Failing(err.to_string())),
         }
@@ -635,7 +733,14 @@ impl RunnerHandle {
         }
         status.enabled = enabled;
         status.state = if enabled { DetectorState::Pending } else { DetectorState::Disabled };
-        Some(status.clone())
+        let snapshot = status.clone();
+        drop(status);
+        // A detector that does not run here must not keep its lease here.
+        if let Some(coordinator) = &self.shared.coordinator {
+            let lease = detector_lease(id);
+            if enabled { coordinator.want(&lease) } else { coordinator.unwant(&lease) }
+        }
+        Some(snapshot)
     }
 
     /// Forget a detector's progress, so its next turn baselines again (the

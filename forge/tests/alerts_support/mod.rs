@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{
     AlertEngine, ChangelogReader, CheckpointStore, EngineSettings, LensApi, LensCallError, LensHealth,
-    LensHealthStatus, LensResponse, NewAlert, Registry, RetryPolicy, SystemClock, Visibility, WebhookService,
+    LensHealthStatus, LensResponse, NewAlert, SqliteRegistry, RetryPolicy, SystemClock, Visibility, WebhookService,
     WebhookSettings,
 };
 use serde_json::{Map, Value, json};
@@ -420,7 +422,7 @@ pub struct Harness {
     temp: Option<TempDir>,
     pub changelog: Changelog,
     pub lens: Arc<FakeLens>,
-    pub registry: Arc<Registry>,
+    pub registry: Arc<SqliteRegistry>,
     pub webhook: Arc<WebhookService>,
     pub webhook_url: String,
     /// Which alert reads which table, for the fake's progress check.
@@ -538,7 +540,7 @@ impl Harness {
     pub fn set_progress(&self, id: &str, progress: u64) {
         self.registry
             .db()
-            .transaction("set progress", |tx| Registry::advance_progress(tx, id, progress))
+            .transaction("set progress", |tx| SqliteRegistry::advance_progress_in(tx, id, progress))
             .unwrap();
     }
 
@@ -609,14 +611,14 @@ impl Harness {
     }
 }
 
-/// [`Registry::open_path`], retried for a moment on a lock conflict: a
+/// [`SqliteRegistry::open_path`], retried for a moment on a lock conflict: a
 /// crash test elsewhere in this binary forks children, and until a child
 /// execs it holds a copy of every descriptor, a just-closed registry's
 /// lock included.
-fn open_registry(path: &Path) -> Registry {
+fn open_registry(path: &Path) -> SqliteRegistry {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match Registry::open_path(path) {
+        match SqliteRegistry::open_path(path) {
             Ok(registry) => return registry,
             Err(err)
                 if matches!(err.as_registry_error(), Some(forge::RegistryError::Conflict { .. }))

@@ -49,6 +49,15 @@ export HELIUS_API_KEY="my-key-here"
 cargo run -p deepana -- --parquet-directory ./data --open
 ```
 
+`PRISM_CLUSTER` picks the cluster (`devnet` by default, `mainnet`,
+`staked-mainnet`). With `PRISM_GRPC_ENDPOINT` set, PRISM learns about new
+slots from that Yellowstone-style gRPC stream instead of polling. Historical
+slots are filled with `deepana backfill`:
+
+```sh
+cargo run -p deepana -- backfill --parquet-directory ./data --from-slot <N> --to-slot <M> --dry-run
+```
+
 The dashboard is at <http://127.0.0.1:8099> (set `DEEPANA_PORT` to change
 the port). Every file any service writes goes under `./data`. The services'
 APIs are on the same port, under `/api/lens`, `/api/forge` and

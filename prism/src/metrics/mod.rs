@@ -184,6 +184,11 @@ label_enum! {
 }
 
 impl EventType {
+    /// The label an event is counted under. A `Backfill` has none of its
+    /// own: the [backfill](crate::backfill) is not part of the pipeline
+    /// these metrics describe and records nothing here. It is classed with
+    /// `New`, the other event that announces written rows, so that the
+    /// label set stays what dashboards and alerts were built on.
     pub const fn of(event: &crate::types::event::ChangeEvent) -> Self {
         use crate::types::event::ChangeEvent;
         match event {
@@ -191,6 +196,7 @@ impl EventType {
             ChangeEvent::Skip { .. } => Self::Skip,
             ChangeEvent::Final { .. } => Self::Final,
             ChangeEvent::Correction { .. } => Self::Correction,
+            ChangeEvent::Backfill { .. } => Self::New,
         }
     }
 }

@@ -89,7 +89,9 @@ use tracing::{debug, info, warn};
 
 use crate::detect::{MAX_SLOTS_SQL, MAX_TX_SLOT_SQL, RunnerHandle};
 use crate::quality::{Auditor, Clock, Overall, QualityReport, Status};
-use crate::store::{Anomaly, AnomalyFilter, AnomalyKind, MAX_DIGEST_BYTES, MAX_LIST_LIMIT, Store};
+use crate::store::postgres_store::DIGEST_LEASE;
+use crate::store::{Anomaly, AnomalyFilter, AnomalyKind, MAX_DIGEST_BYTES, MAX_LIST_LIMIT, Store, StoreError};
+use forge::coordination::Coordinator;
 
 /// A stored digest, as the store returns it. `created_at` is when it was
 /// built; the body has no time of its own.
@@ -288,6 +290,10 @@ pub enum DigestState {
     AheadOfData,
     /// The last build or store call failed; retried next tick.
     Failing,
+    /// Another instance holds the digest scheduler's lease and builds the
+    /// digests; this one only serves them. PostgreSQL with several
+    /// instances only.
+    Standby,
 }
 
 /// A window's bounds.
@@ -1150,6 +1156,8 @@ struct Shared {
     /// Held by a preview: one at a time.
     preview: tokio::sync::Mutex<()>,
     cancel: CancellationToken,
+    /// `None`: this scheduler is the only one.
+    coordinator: Option<Coordinator>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1199,8 +1207,22 @@ impl Digester {
                 }),
                 preview: tokio::sync::Mutex::new(()),
                 cancel: CancellationToken::new(),
+                coordinator: None,
             }),
         }
+    }
+
+    /// Make this scheduler one of several on one database: it builds and
+    /// stores digests only while `coordinator` holds the
+    /// [`DIGEST_LEASE`], and every stored digest is fenced with it (the
+    /// store checks the lease inside the insert's transaction). The others
+    /// stand by and take over within one lease TTL. Previews and reads are
+    /// served by every instance. Call before [`Self::handle`].
+    pub fn with_coordinator(mut self, coordinator: Coordinator) -> Self {
+        coordinator.want(DIGEST_LEASE);
+        Arc::get_mut(&mut self.shared).expect("with_coordinator is called before any handle is taken").coordinator =
+            Some(coordinator);
+        self
     }
 
     pub fn handle(&self) -> DigestHandle {
@@ -1240,6 +1262,10 @@ impl Digester {
         let shared = &self.shared;
         let now = shared.clock.now_unix_secs();
         lock(&shared.inner).status.last_tick_at = Some(now);
+        if shared.coordinator.as_ref().is_some_and(|coordinator| !coordinator.holds(DIGEST_LEASE)) {
+            return self.set(DigestState::Standby, None);
+        }
+        let lease = shared.coordinator.as_ref().map(|coordinator| coordinator.claim(DIGEST_LEASE));
 
         let facts = match facts(shared).await {
             Ok(f) => f,
@@ -1322,7 +1348,30 @@ impl Digester {
                 }
             };
             let (start, end) = (window.start_slot, window.end_slot);
-            match store_call(shared, move |s| s.insert_digest(start, end, &body)).await {
+            let claim = lease.clone();
+            let stored = {
+                let store = shared.store.clone();
+                tokio::task::spawn_blocking(move || match &claim {
+                    Some(lease) => store.insert_digest_fenced(lease, start, end, &body),
+                    None => store.insert_digest(start, end, &body),
+                })
+                .await
+            };
+            let stored = match stored {
+                Ok(Err(err)) if matches!(err.as_store_error(), Some(StoreError::LeaseLost { .. })) => {
+                    // Another instance schedules digests now. Nothing was
+                    // stored; stand by.
+                    if let Some(coordinator) = &shared.coordinator {
+                        coordinator.mark_lost(DIGEST_LEASE);
+                    }
+                    warn!(start_slot = start, "digest lease lost mid-tick; nothing stored");
+                    outcome = (DigestState::Standby, None);
+                    break;
+                }
+                Ok(result) => result.map_err(|e| DigestError::Store(e.to_string())),
+                Err(e) => Err(DigestError::Store(format!("store task failed: {e}"))),
+            };
+            match stored {
                 Ok(inserted) => {
                     let mut inner = lock(&shared.inner);
                     if inserted {

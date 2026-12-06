@@ -11,6 +11,8 @@ mod webhook_support;
 use std::time::Duration;
 
 use alerts_support::*;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{AlertUpdate, EngineSettings, FailureKind, LensCallError, Pass};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -728,5 +730,8 @@ fn engine_settings_from_config_add_no_config_fields() {
     let settings = EngineSettings::from_config(&config);
     assert_eq!(settings.poll_interval, Duration::from_millis(250));
     assert_eq!(settings.gate_timeout, forge::DEFAULT_GATE_TIMEOUT);
-    assert_eq!(forge::config::ENV_VARS.len(), 9);
+    // 9, plus the 6 storage variables (FORGE_STORAGE, FORGE_DATABASE_URL,
+    // FORGE_PG_POOL_SIZE, FORGE_PG_STATEMENT_TIMEOUT_MS, FORGE_LEASE_TTL_MS,
+    // FORGE_HEARTBEAT_INTERVAL_MS), none the engine's.
+    assert_eq!(forge::config::ENV_VARS.len(), 15);
 }

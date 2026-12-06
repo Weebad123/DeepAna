@@ -16,10 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::TempDir;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::config::{ENV_BIND_ADDRESS, ENV_CHANGELOG_PATH, ENV_DB_PATH, ENV_LENS_URL};
 use forge::{
     AlertEngine, AppState, ChangelogReader, CheckpointStore, ForgeConfig, LensApi, LensClient, LensClientSettings,
-    Registry, WebhookService,
+    SqliteRegistry, WebhookService,
 };
 use lens::{LensConfig, QueryEngine};
 use prism::storage::{ParquetWriter, Storage};
@@ -89,7 +91,7 @@ impl Stack {
         tokio::spawn(lens::serve_on(lens_listener, Arc::clone(&lens_engine), std::future::pending()));
 
         let config = Arc::new(forge_config(dir.path(), &lens_url, None).unwrap());
-        let registry = Arc::new(Registry::open(&config).unwrap());
+        let registry = Arc::new(SqliteRegistry::open(&config).unwrap());
         let reader = ChangelogReader::open(&config, CheckpointStore::for_config(&config)).unwrap();
         let settings = LensClientSettings {
             request_timeout: Duration::from_secs(60),
@@ -258,7 +260,7 @@ async fn health_composes_the_real_lens_verdict() {
     assert_eq!(body["status"], json!("healthy"), "{body}");
     assert_eq!(body["lens"]["reachable"], json!(true));
     assert_eq!(body["lens"]["status"], json!("healthy"));
-    assert_eq!(body["registry"], json!({ "schema_version": 2, "alerts": 0, "saved_queries": 0 }));
+    assert_eq!(body["registry"], json!({ "backend": "sqlite", "schema_version": 2, "alerts": 0, "saved_queries": 0 }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,4 +1,7 @@
-//! The outbox: every read and write on the `deliveries` table.
+//! The outbox: every read and write on the `deliveries` table, behind the
+//! [`OutboxStore`] trait, with a SQLite ([`SqliteOutbox`]) and a PostgreSQL
+//! ([`PostgresOutbox`](super::PostgresOutbox)) implementation that behave
+//! identically for one FORGE instance.
 //!
 //! The registry creates the table (see `registry/mod.rs`); this module is
 //! the only code that touches its rows. A row is one fired slot range of one
@@ -24,22 +27,24 @@
 //!   is a row state, not evaluator memory, so it survives restarts.
 //! * `pending`: due once `next_attempt_at` has passed.
 //! * `delivered` and `failed` are terminal; only an operator's
-//!   [`Outbox::requeue`] takes a `failed` row back to `pending`.
+//!   [`OutboxStore::requeue`] takes a `failed` row back to `pending`.
 //!
 //! # Rules
 //!
 //! * **One row per range.** `UNIQUE (alert_id, to_slot)`: re-evaluating a
 //!   range after a crash returns [`Enqueued::Duplicate`] instead of a second
-//!   row. [`Outbox::enqueue`] runs in the caller's transaction, so the row
-//!   commits together with the alert's progress.
+//!   row.
+//! * **Progress and row commit together.** [`OutboxStore::fire_alert`]
+//!   advances the alert's `last_evaluated_slot` and inserts its row in one
+//!   transaction; see its docs for how a re-fire is answered.
 //! * **The attempt is recorded before the request is sent.**
-//!   [`Outbox::begin_attempt`] increments `attempts` and moves
+//!   [`OutboxStore::begin_attempt`] increments `attempts` and moves
 //!   `next_attempt_at` one lease into the future, in one transaction. A crash
 //!   mid-send therefore costs one attempt, and the row is due again when the
 //!   lease runs out. The lease is `visibility_timeout_secs`, which the config
 //!   keeps above the request timeout.
-//! * **Guarded outcomes.** [`Outbox::record_success`] and
-//!   [`Outbox::record_failure`] only apply while the row is still `pending`
+//! * **Guarded outcomes.** [`OutboxStore::record_success`] and
+//!   [`OutboxStore::record_failure`] only apply while the row is still `pending`
 //!   *and* still on the attempt they report. A late outcome of an older
 //!   attempt is [`Recorded::Stale`] and changes nothing.
 //! * **Bounded attempts.** The failure of attempt `max_attempts` is
@@ -63,13 +68,15 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{ForgeError, ForgeResult};
-use crate::registry::{Db, RegistryError, slot_to_sql};
+use crate::registry::{Db, RegistryError, SqliteRegistry, slot_to_sql};
+use crate::storage::StorageBackend;
+use crate::storage::lease::LeaseClaim;
 
 /// Every delivery id is this prefix and 32 lowercase hex digits.
 pub const DELIVERY_ID_PREFIX: &str = "dlv_";
 /// Longest `last_error` stored, in bytes.
 pub const MAX_ERROR_LEN: usize = 512;
-/// Most rows [`Outbox::list`] returns at once.
+/// Most rows [`OutboxStore::list`] returns at once.
 pub const MAX_LIST_LIMIT: usize = 1000;
 /// What sensitive text in `last_error` is replaced with.
 pub const REDACTED: &str = "<redacted>";
@@ -138,7 +145,7 @@ impl NewDelivery {
     }
 }
 
-/// What [`Outbox::enqueue`] did.
+/// What [`OutboxStore::enqueue`] and [`OutboxStore::fire_alert`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enqueued {
     /// A new row.
@@ -227,86 +234,318 @@ pub struct OutboxDepth {
 }
 
 // ---------------------------------------------------------------------------
-// Outbox
+// OutboxStore
 // ---------------------------------------------------------------------------
 
-/// The `deliveries` table, through the registry's shared connection.
+/// The `deliveries` table, on any backend. Times are unix ms supplied by
+/// the caller. Every error is a [`ForgeError::RegistryError`] carrying a
+/// [`RegistryError`], with the same variant on every backend.
+pub trait OutboxStore: Send + Sync + std::fmt::Debug {
+    fn backend(&self) -> StorageBackend;
+
+    /// Attempts per delivery, the first included.
+    fn max_attempts(&self) -> u32;
+
+    /// Insert `new`, in its own transaction, as `held` when it has a
+    /// `release_after_slot` and `pending` (due at `now_ms`) otherwise.
+    ///
+    /// A second row for the same `(alert_id, to_slot)` is not written:
+    /// [`Enqueued::Duplicate`] names the existing one. An unknown alert fails
+    /// the foreign key: a [`RegistryError::Storage`].
+    fn enqueue(&self, new: &NewDelivery, now_ms: i64) -> ForgeResult<Enqueued>;
+
+    /// Fire alert `alert_id` for the range ending at `to_slot`: advance its
+    /// `last_evaluated_slot` to `to_slot` **and** enqueue `delivery`, in one
+    /// transaction. Either both commit or neither does, so a crash can never
+    /// leave progress without its delivery (a range lost) or a delivery
+    /// without its progress (a range fired twice).
+    ///
+    /// | Stored state                                             | Outcome                                       |
+    /// |----------------------------------------------------------|-----------------------------------------------|
+    /// | progress below `to_slot` (or none)                       | progress advanced, row [`Enqueued::Inserted`] |
+    /// | progress below `to_slot`, row for `to_slot` exists (progress was reset) | progress advanced, [`Enqueued::Duplicate`] |
+    /// | progress at or past `to_slot`, row for `to_slot` exists (a re-fire)     | [`Enqueued::Duplicate`]; **nothing changes** |
+    /// | progress at or past `to_slot`, no row                    | [`RegistryError::Conflict`]; nothing changes  |
+    /// | unknown alert                                            | [`RegistryError::NotFound`]; nothing changes  |
+    ///
+    /// `delivery` must name `alert_id` and `to_slot` and pass
+    /// [`NewDelivery::validate`] ([`RegistryError::Invalid`] otherwise).
+    /// Progress never moves backwards.
+    fn fire_alert(&self, alert_id: &str, to_slot: u64, delivery: &NewDelivery, now_ms: i64) -> ForgeResult<Enqueued>;
+
+    /// [`Self::fire_alert`] by the alert engine's leader: committed only if
+    /// `lease` is live when the transaction checks it, first thing (see
+    /// [`crate::storage::lease`]). Otherwise [`RegistryError::LeaseLost`]
+    /// and nothing is written: a leader that was frozen past its lease and
+    /// woke up cannot fire. On SQLite, which is single-instance, this is
+    /// [`Self::fire_alert`].
+    fn fire_alert_fenced(
+        &self,
+        lease: &LeaseClaim,
+        alert_id: &str,
+        to_slot: u64,
+        delivery: &NewDelivery,
+        now_ms: i64,
+    ) -> ForgeResult<Enqueued> {
+        let _ = lease;
+        self.fire_alert(alert_id, to_slot, delivery, now_ms)
+    }
+
+    /// Claims that lost to another instance since this process started
+    /// (always 0 on SQLite).
+    fn claim_conflicts(&self) -> u64 {
+        0
+    }
+
+    /// Move every `held` row whose `release_after_slot <= final_slot` to
+    /// `pending`, due at `now_ms`. Idempotent, also when several instances
+    /// call it at once: each row moves once, and the calls' counts add up
+    /// to the rows moved. Returns how many this call moved.
+    fn release_up_to(&self, final_slot: u64, now_ms: i64) -> ForgeResult<usize>;
+
+    /// Claim the earliest due `pending` row (oldest first on a tie, then
+    /// insertion order) whose alert is not in `busy_alerts`: count the
+    /// attempt, stamp `last_attempt_at`, and push `next_attempt_at` one
+    /// lease out, all before returning it. `None` when nothing is due.
+    ///
+    /// A due row that has already used every attempt (its last one was
+    /// interrupted) is marked `failed` on the way, and never returned.
+    ///
+    /// Across instances (PostgreSQL): a row is claimed by at most one
+    /// instance, and no row is claimed for an alert that has a delivery in
+    /// flight on **any** instance. Callers on other instances skip what one
+    /// is claiming rather than wait for it.
+    fn begin_attempt(&self, now_ms: i64, busy_alerts: &HashSet<String>) -> ForgeResult<Option<Attempt>>;
+
+    /// Attempt `attempt` got a 2xx: `pending` to `delivered`.
+    fn record_success(&self, delivery_id: &str, attempt: u32, status_code: u16, now_ms: i64) -> ForgeResult<Recorded>;
+
+    /// Attempt `attempt` failed with `error` (and the response's
+    /// `status_code`, if one came back). Due again at `retry_at_ms`, or
+    /// `failed` if that was the last attempt. `error` is stored cleaned
+    /// (see [`clean_error`]).
+    fn record_failure(
+        &self,
+        delivery_id: &str,
+        attempt: u32,
+        status_code: Option<u16>,
+        error: &str,
+        retry_at_ms: i64,
+    ) -> ForgeResult<Recorded>;
+
+    /// An operator retry: `failed` to `pending`, attempts reset, due at
+    /// `now_ms`. Any other status is a [`RegistryError::Conflict`]; an
+    /// unknown id [`RegistryError::NotFound`].
+    fn requeue(&self, delivery_id: &str, now_ms: i64) -> ForgeResult<Delivery>;
+
+    fn get(&self, delivery_id: &str) -> ForgeResult<Delivery>;
+
+    /// Up to `limit` (1 to [`MAX_LIST_LIMIT`]) of an alert's deliveries,
+    /// newest first (insertion order within one millisecond). An unknown
+    /// alert has none.
+    fn list(&self, alert_id: &str, limit: usize) -> ForgeResult<Vec<Delivery>> {
+        self.list_with_status(alert_id, limit, None)
+    }
+
+    /// [`Self::list`], only rows in `status` when it is given. The filter is
+    /// applied before the limit, so a full page means there may be more.
+    fn list_with_status(&self, alert_id: &str, limit: usize, status: Option<DeliveryStatus>)
+    -> ForgeResult<Vec<Delivery>>;
+
+    /// Rows per status, and the age of the oldest `pending` row at `now_ms`.
+    fn depth(&self, now_ms: i64) -> ForgeResult<OutboxDepth>;
+}
+
+/// `max_attempts` and `lease` checked, as every backend's constructor does.
+pub(crate) fn checked_policy(max_attempts: u32, lease: Duration) -> ForgeResult<i64> {
+    if max_attempts == 0 {
+        return Err(ForgeError::config("webhook_max_attempts", "must be at least 1"));
+    }
+    i64::try_from(lease.as_millis())
+        .ok()
+        .filter(|ms| *ms > 0)
+        .ok_or_else(|| ForgeError::config("visibility_timeout_secs", "lease must be 1 ms to i64::MAX ms"))
+}
+
+/// The checks [`OutboxStore::fire_alert`] makes before touching the
+/// database. Returns `to_slot` as stored.
+pub(crate) fn check_fire(alert_id: &str, to_slot: u64, delivery: &NewDelivery) -> Result<i64, RegistryError> {
+    if delivery.alert_id != alert_id {
+        return Err(RegistryError::invalid("alert_id", "the delivery names another alert"));
+    }
+    if delivery.to_slot != to_slot {
+        return Err(RegistryError::invalid("to_slot", "the delivery names another range"));
+    }
+    delivery.validate()?;
+    slot_to_sql("to_slot", to_slot)
+}
+
+/// The values [`OutboxStore::enqueue`] binds for `new`.
+pub(crate) struct PreparedDelivery {
+    pub delivery_id: String,
+    pub to_slot: i64,
+    pub release_after_slot: Option<i64>,
+    pub status: DeliveryStatus,
+}
+
+pub(crate) fn prepare_delivery(new: &NewDelivery) -> Result<PreparedDelivery, RegistryError> {
+    new.validate()?;
+    let to_slot = slot_to_sql("to_slot", new.to_slot)?;
+    let release_after_slot = new
+        .release_after_slot
+        .map(|slot| slot_to_sql("release_after_slot", slot))
+        .transpose()?;
+    let status = match release_after_slot {
+        Some(_) => DeliveryStatus::Held,
+        None => DeliveryStatus::Pending,
+    };
+    Ok(PreparedDelivery { delivery_id: new_delivery_id(), to_slot, release_after_slot, status })
+}
+
+/// What `last_error` says about a row whose last attempt never reported.
+pub(crate) fn interrupted_error(done: u32) -> String {
+    format!("gave up after {done} attempts; the last was interrupted before its outcome was recorded")
+}
+
+pub(crate) fn requeue_conflict(delivery_id: &str, status: DeliveryStatus) -> RegistryError {
+    RegistryError::conflict(format!(
+        "delivery {delivery_id} is {}; only failed deliveries can be requeued",
+        status.as_str()
+    ))
+}
+
+pub(crate) fn check_limit(limit: usize) -> Result<i64, RegistryError> {
+    if !(1..=MAX_LIST_LIMIT).contains(&limit) {
+        return Err(RegistryError::invalid("limit", format!("must be 1 to {MAX_LIST_LIMIT}, got {limit}")));
+    }
+    Ok(limit as i64)
+}
+
+/// The outcome of a failed attempt, and the row's next status and due time.
+pub(crate) fn failure_outcome(attempt: u32, max_attempts: u32, retry_at_ms: i64) -> (Recorded, DeliveryStatus, Option<i64>) {
+    if attempt >= max_attempts {
+        (Recorded::Failed, DeliveryStatus::Failed, None)
+    } else {
+        (Recorded::Retrying { next_attempt_at: retry_at_ms }, DeliveryStatus::Pending, Some(retry_at_ms))
+    }
+}
+
+pub(crate) fn add_depth(depth: &mut OutboxDepth, status: &str, count: i64) -> Result<(), RegistryError> {
+    let count = u64::try_from(count).unwrap_or_default();
+    match DeliveryStatus::parse(status) {
+        Some(DeliveryStatus::Held) => depth.held = count,
+        Some(DeliveryStatus::Pending) => depth.pending = count,
+        Some(DeliveryStatus::Delivered) => depth.delivered = count,
+        Some(DeliveryStatus::Failed) => depth.failed = count,
+        None => return Err(RegistryError::storage(format!("unknown delivery status {status:?}"))),
+    }
+    Ok(())
+}
+
+pub(crate) fn pending_age(now_ms: i64, oldest: Option<i64>) -> Option<u64> {
+    oldest.map(|created| u64::try_from(now_ms.saturating_sub(created)).unwrap_or(0))
+}
+
+// ---------------------------------------------------------------------------
+// SqliteOutbox
+// ---------------------------------------------------------------------------
+
+/// The SQLite [`OutboxStore`], through the registry's shared connection.
 #[derive(Debug, Clone)]
-pub struct Outbox {
+pub struct SqliteOutbox {
     db: Db,
     max_attempts: u32,
     lease_ms: i64,
 }
 
-impl Outbox {
+impl SqliteOutbox {
     /// `max_attempts` counts the first attempt; `lease` is how long a claimed
-    /// row stays invisible to [`Outbox::begin_attempt`].
+    /// row stays invisible to [`OutboxStore::begin_attempt`].
     pub fn new(db: Db, max_attempts: u32, lease: Duration) -> ForgeResult<Self> {
-        if max_attempts == 0 {
-            return Err(ForgeError::config("webhook_max_attempts", "must be at least 1"));
-        }
-        let lease_ms = i64::try_from(lease.as_millis())
-            .ok()
-            .filter(|ms| *ms > 0)
-            .ok_or_else(|| ForgeError::config("visibility_timeout_secs", "lease must be 1 ms to i64::MAX ms"))?;
-        Ok(Self {
-            db,
-            max_attempts,
-            lease_ms,
-        })
+        let lease_ms = checked_policy(max_attempts, lease)?;
+        Ok(Self { db, max_attempts, lease_ms })
     }
 
-    pub const fn max_attempts(&self) -> u32 {
-        self.max_attempts
-    }
-
-    /// Insert `new` inside the caller's transaction `tx`, as `held` when it
-    /// has a `release_after_slot` and `pending` (due at `now_ms`) otherwise.
-    ///
-    /// A second row for the same `(alert_id, to_slot)` is not written:
-    /// [`Enqueued::Duplicate`] names the existing one. An unknown alert fails
-    /// the foreign key, and so the caller's transaction.
-    pub fn enqueue(tx: &Transaction<'_>, new: &NewDelivery, now_ms: i64) -> Result<Enqueued, RegistryError> {
-        new.validate()?;
-        let to_slot = slot_to_sql("to_slot", new.to_slot)?;
-        let release_after_slot = new
-            .release_after_slot
-            .map(|slot| slot_to_sql("release_after_slot", slot))
-            .transpose()?;
-        let status = match release_after_slot {
-            Some(_) => DeliveryStatus::Held,
-            None => DeliveryStatus::Pending,
-        };
-        let delivery_id = new_delivery_id();
+    /// Insert `new` inside the caller's transaction `tx`; see
+    /// [`OutboxStore::enqueue`].
+    pub fn enqueue_in(tx: &Transaction<'_>, new: &NewDelivery, now_ms: i64) -> Result<Enqueued, RegistryError> {
+        let row = prepare_delivery(new)?;
         let inserted = tx.execute(
             "INSERT INTO deliveries (delivery_id, alert_id, to_slot, payload, status, release_after_slot,
                                      attempts, next_attempt_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
              ON CONFLICT (alert_id, to_slot) DO NOTHING",
             params![
-                delivery_id,
+                row.delivery_id,
                 new.alert_id,
-                to_slot,
+                row.to_slot,
                 new.payload,
-                status.as_str(),
-                release_after_slot,
+                row.status.as_str(),
+                row.release_after_slot,
                 now_ms
             ],
         )?;
         if inserted == 1 {
-            return Ok(Enqueued::Inserted { delivery_id });
+            return Ok(Enqueued::Inserted { delivery_id: row.delivery_id });
         }
         let existing = tx.query_row(
             "SELECT delivery_id FROM deliveries WHERE alert_id = ?1 AND to_slot = ?2",
-            params![new.alert_id, to_slot],
+            params![new.alert_id, row.to_slot],
             |row| row.get(0),
         )?;
         Ok(Enqueued::Duplicate { delivery_id: existing })
     }
 
-    /// Move every `held` row whose `release_after_slot <= final_slot` to
-    /// `pending`, due at `now_ms`. Idempotent; returns how many moved.
-    pub fn release_up_to(&self, final_slot: u64, now_ms: i64) -> ForgeResult<usize> {
+    /// [`OutboxStore::fire_alert`] inside the caller's transaction `tx`.
+    pub fn fire_in(
+        tx: &Transaction<'_>,
+        alert_id: &str,
+        to_slot: u64,
+        delivery: &NewDelivery,
+        now_ms: i64,
+    ) -> Result<Enqueued, RegistryError> {
+        let slot = check_fire(alert_id, to_slot, delivery)?;
+        let progress: Option<Option<i64>> = tx
+            .query_row("SELECT last_evaluated_slot FROM alerts WHERE id = ?1", [alert_id], |row| row.get(0))
+            .optional()?;
+        let Some(progress) = progress else {
+            return Err(RegistryError::not_found("alert", alert_id));
+        };
+        if progress.is_some_and(|progress| progress >= slot) {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT delivery_id FROM deliveries WHERE alert_id = ?1 AND to_slot = ?2",
+                    params![alert_id, slot],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(delivery_id) = existing {
+                return Ok(Enqueued::Duplicate { delivery_id });
+            }
+        }
+        SqliteRegistry::advance_progress_in(tx, alert_id, to_slot)?;
+        Self::enqueue_in(tx, delivery, now_ms)
+    }
+}
+
+impl OutboxStore for SqliteOutbox {
+    fn backend(&self) -> StorageBackend {
+        StorageBackend::Sqlite
+    }
+
+    fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    fn enqueue(&self, new: &NewDelivery, now_ms: i64) -> ForgeResult<Enqueued> {
+        self.db.transaction("enqueue delivery", |tx| Self::enqueue_in(tx, new, now_ms))
+    }
+
+    fn fire_alert(&self, alert_id: &str, to_slot: u64, delivery: &NewDelivery, now_ms: i64) -> ForgeResult<Enqueued> {
+        self.db.transaction("evaluate alert", |tx| Self::fire_in(tx, alert_id, to_slot, delivery, now_ms))
+    }
+
+    fn release_up_to(&self, final_slot: u64, now_ms: i64) -> ForgeResult<usize> {
         self.db.with_conn("release held deliveries", |conn| {
             let final_slot = slot_to_sql("final_slot", final_slot)?;
             Ok(conn.execute(
@@ -317,14 +556,7 @@ impl Outbox {
         })
     }
 
-    /// Claim the earliest due `pending` row (oldest first on a tie) whose
-    /// alert is not in `busy_alerts`: count the attempt, stamp
-    /// `last_attempt_at`, and push `next_attempt_at` one lease out, all
-    /// before returning it. `None` when nothing is due.
-    ///
-    /// A due row that has already used every attempt (its last one was
-    /// interrupted) is marked `failed` on the way, and never returned.
-    pub fn begin_attempt(&self, now_ms: i64, busy_alerts: &HashSet<String>) -> ForgeResult<Option<Attempt>> {
+    fn begin_attempt(&self, now_ms: i64, busy_alerts: &HashSet<String>) -> ForgeResult<Option<Attempt>> {
         let mut sql = String::from(
             "SELECT d.delivery_id, d.alert_id, d.to_slot, d.payload, d.attempts, a.webhook_url, a.secret
              FROM deliveries d JOIN alerts a ON a.id = d.alert_id
@@ -351,10 +583,7 @@ impl Outbox {
                     tx.execute(
                         "UPDATE deliveries SET status = 'failed', last_error = ?2
                          WHERE delivery_id = ?1 AND status = 'pending'",
-                        params![
-                            attempt.delivery_id,
-                            format!("gave up after {done} attempts; the last was interrupted before its outcome was recorded")
-                        ],
+                        params![attempt.delivery_id, interrupted_error(done)],
                     )?;
                     continue;
                 }
@@ -369,8 +598,7 @@ impl Outbox {
         })
     }
 
-    /// Attempt `attempt` got a 2xx: `pending` to `delivered`.
-    pub fn record_success(&self, delivery_id: &str, attempt: u32, status_code: u16, now_ms: i64) -> ForgeResult<Recorded> {
+    fn record_success(&self, delivery_id: &str, attempt: u32, status_code: u16, now_ms: i64) -> ForgeResult<Recorded> {
         self.db.with_conn("record delivery success", |conn| {
             let changed = conn.execute(
                 "UPDATE deliveries
@@ -382,10 +610,7 @@ impl Outbox {
         })
     }
 
-    /// Attempt `attempt` failed with `error` (and the response's
-    /// `status_code`, if one came back). Due again at `retry_at_ms`, or
-    /// `failed` if that was the last attempt.
-    pub fn record_failure(
+    fn record_failure(
         &self,
         delivery_id: &str,
         attempt: u32,
@@ -406,17 +631,7 @@ impl Outbox {
                 return Ok(Recorded::Stale);
             };
             let error = clean_error(error, &webhook_url, &secret);
-            let outcome = if attempt >= self.max_attempts {
-                Recorded::Failed
-            } else {
-                Recorded::Retrying {
-                    next_attempt_at: retry_at_ms,
-                }
-            };
-            let (status, next) = match outcome {
-                Recorded::Retrying { next_attempt_at } => (DeliveryStatus::Pending, Some(next_attempt_at)),
-                _ => (DeliveryStatus::Failed, None),
-            };
+            let (outcome, status, next) = failure_outcome(attempt, self.max_attempts, retry_at_ms);
             tx.execute(
                 "UPDATE deliveries
                  SET status = ?2, next_attempt_at = COALESCE(?3, next_attempt_at),
@@ -428,9 +643,7 @@ impl Outbox {
         })
     }
 
-    /// An operator retry: `failed` to `pending`, attempts reset, due at
-    /// `now_ms`. Any other status is a [`RegistryError::Conflict`].
-    pub fn requeue(&self, delivery_id: &str, now_ms: i64) -> ForgeResult<Delivery> {
+    fn requeue(&self, delivery_id: &str, now_ms: i64) -> ForgeResult<Delivery> {
         self.db.transaction("requeue delivery", |tx| {
             let changed = tx.execute(
                 "UPDATE deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?2
@@ -439,67 +652,45 @@ impl Outbox {
             )?;
             let delivery = select_delivery(tx, delivery_id)?;
             if changed == 0 {
-                return Err(RegistryError::conflict(format!(
-                    "delivery {delivery_id} is {}; only failed deliveries can be requeued",
-                    delivery.status.as_str()
-                )));
+                return Err(requeue_conflict(delivery_id, delivery.status));
             }
             Ok(delivery)
         })
     }
 
-    pub fn get(&self, delivery_id: &str) -> ForgeResult<Delivery> {
+    fn get(&self, delivery_id: &str) -> ForgeResult<Delivery> {
         self.db.with_conn("get delivery", |conn| select_delivery(conn, delivery_id))
     }
 
-    /// Up to `limit` (1 to [`MAX_LIST_LIMIT`]) of an alert's deliveries,
-    /// newest first (insertion order within one millisecond). An unknown
-    /// alert has none.
-    pub fn list(&self, alert_id: &str, limit: usize) -> ForgeResult<Vec<Delivery>> {
-        self.list_with_status(alert_id, limit, None)
-    }
-
-    /// [`Self::list`], only rows in `status` when it is given. The filter is
-    /// applied before the limit, so a full page means there may be more.
-    pub fn list_with_status(
+    fn list_with_status(
         &self,
         alert_id: &str,
         limit: usize,
         status: Option<DeliveryStatus>,
     ) -> ForgeResult<Vec<Delivery>> {
         self.db.with_conn("list deliveries", |conn| {
-            if !(1..=MAX_LIST_LIMIT).contains(&limit) {
-                return Err(RegistryError::invalid("limit", format!("must be 1 to {MAX_LIST_LIMIT}, got {limit}")));
-            }
+            let limit = check_limit(limit)?;
             let mut stmt = conn.prepare(&format!(
                 "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE alert_id = ?1 AND (?3 IS NULL OR status = ?3)
                  ORDER BY created_at DESC, rowid DESC LIMIT ?2"
             ))?;
-            let rows = stmt.query_map(params![alert_id, limit as i64, status.map(DeliveryStatus::as_str)], read_delivery)?;
+            let rows = stmt.query_map(params![alert_id, limit, status.map(DeliveryStatus::as_str)], read_delivery)?;
             rows.map(|row| row?).collect()
         })
     }
 
-    /// Rows per status, and the age of the oldest `pending` row at `now_ms`.
-    pub fn depth(&self, now_ms: i64) -> ForgeResult<OutboxDepth> {
+    fn depth(&self, now_ms: i64) -> ForgeResult<OutboxDepth> {
         self.db.with_conn("outbox depth", |conn| {
             let mut depth = OutboxDepth::default();
             let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM deliveries GROUP BY status")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let status: String = row.get(0)?;
-                let count = u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default();
-                match DeliveryStatus::parse(&status) {
-                    Some(DeliveryStatus::Held) => depth.held = count,
-                    Some(DeliveryStatus::Pending) => depth.pending = count,
-                    Some(DeliveryStatus::Delivered) => depth.delivered = count,
-                    Some(DeliveryStatus::Failed) => depth.failed = count,
-                    None => return Err(RegistryError::storage(format!("unknown delivery status {status:?}"))),
-                }
+                add_depth(&mut depth, &status, row.get(1)?)?;
             }
             let oldest: Option<i64> =
                 conn.query_row("SELECT MIN(created_at) FROM deliveries WHERE status = 'pending'", [], |row| row.get(0))?;
-            depth.oldest_pending_age_ms = oldest.map(|created| u64::try_from(now_ms.saturating_sub(created)).unwrap_or(0));
+            depth.oldest_pending_age_ms = pending_age(now_ms, oldest);
             Ok(depth)
         })
     }
@@ -510,7 +701,7 @@ impl Outbox {
 // ---------------------------------------------------------------------------
 
 /// `dlv_` and a UUID v4 as 32 lowercase hex digits.
-fn new_delivery_id() -> String {
+pub(crate) fn new_delivery_id() -> String {
     format!("{DELIVERY_ID_PREFIX}{}", uuid::Uuid::new_v4().simple())
 }
 
@@ -631,44 +822,13 @@ fn read_delivery(row: &Row<'_>) -> rusqlite::Result<Result<Delivery, RegistryErr
 
 #[cfg(test)]
 mod tests {
+    // Every database-backed behaviour (enqueue, claims, leases, outcomes,
+    // requeue, listing, depth, fire_alert) is in
+    // `tests/storage_conformance_test.rs`, run on SQLite and PostgreSQL.
     use super::*;
 
     const SECRET: &str = "s3cr3t-s3cr3t-16";
     const URL: &str = "https://hooks.example.com/services/T0/B1/XyZ?token=abc123";
-    const LEASE: Duration = Duration::from_secs(60);
-
-    fn outbox(max_attempts: u32) -> Outbox {
-        let db = Db::open_in_memory();
-        db.with_conn("seed", |conn| {
-            for id in ["a1", "a2"] {
-                conn.execute(
-                    "INSERT INTO alerts (id, name, sql, webhook_url, secret, wait_for_final, enabled, created_at, updated_at)
-                     VALUES (?1, ?1, 'x', ?2, ?3, 0, 1, 0, 0)",
-                    params![id, URL, SECRET],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        Outbox::new(db, max_attempts, LEASE).unwrap()
-    }
-
-    fn new(alert_id: &str, to_slot: u64, hold: bool) -> NewDelivery {
-        NewDelivery {
-            alert_id: alert_id.into(),
-            to_slot,
-            payload: format!(r#"{{"to_slot":{to_slot}}}"#),
-            release_after_slot: hold.then_some(to_slot),
-        }
-    }
-
-    fn enqueue(outbox: &Outbox, new: &NewDelivery, now: i64) -> Result<Enqueued, ForgeError> {
-        outbox.db.transaction("enqueue", |tx| Outbox::enqueue(tx, new, now))
-    }
-
-    fn none() -> HashSet<String> {
-        HashSet::new()
-    }
 
     #[test]
     fn statuses_round_trip() {
@@ -683,181 +843,37 @@ mod tests {
     #[test]
     fn construction_is_checked() {
         let db = Db::open_in_memory();
-        assert!(Outbox::new(db.clone(), 0, LEASE).is_err());
-        assert!(Outbox::new(db.clone(), 1, Duration::ZERO).is_err());
-        assert!(Outbox::new(db.clone(), 1, Duration::MAX).is_err());
-        assert!(Outbox::new(db, 1, Duration::from_millis(1)).is_ok());
+        assert!(SqliteOutbox::new(db.clone(), 0, Duration::from_secs(60)).is_err());
+        assert!(SqliteOutbox::new(db.clone(), 1, Duration::ZERO).is_err());
+        assert!(SqliteOutbox::new(db.clone(), 1, Duration::MAX).is_err());
+        assert!(SqliteOutbox::new(db, 1, Duration::from_millis(1)).is_ok());
     }
 
     #[test]
-    fn enqueue_inserts_once_per_range() {
-        let outbox = outbox(3);
-        let first = enqueue(&outbox, &new("a1", 10, false), 5).unwrap();
-        let Enqueued::Inserted { delivery_id } = &first else { panic!("{first:?}") };
-        assert!(delivery_id.starts_with(DELIVERY_ID_PREFIX) && delivery_id.len() == 36, "{delivery_id}");
-
-        let again = enqueue(&outbox, &new("a1", 10, false), 6).unwrap();
-        assert_eq!(again, Enqueued::Duplicate { delivery_id: delivery_id.clone() });
-        // Same slot, other alert: a separate range.
-        assert!(matches!(enqueue(&outbox, &new("a2", 10, false), 6).unwrap(), Enqueued::Inserted { .. }));
-
-        let row = outbox.get(delivery_id).unwrap();
-        assert_eq!((row.status, row.attempts, row.next_attempt_at, row.created_at), (DeliveryStatus::Pending, 0, 5, 5));
+    fn fire_checks_the_delivery_matches() {
+        let new = NewDelivery { alert_id: "a".into(), to_slot: 3, payload: "{}".into(), release_after_slot: None };
+        assert_eq!(check_fire("a", 3, &new).unwrap(), 3);
+        assert_eq!(check_fire("b", 3, &new).unwrap_err().http_status(), 400);
+        assert_eq!(check_fire("a", 4, &new).unwrap_err().http_status(), 400);
     }
 
     #[test]
-    fn enqueue_validates() {
-        let outbox = outbox(3);
-        let mut bad = new("a1", 1, false);
-        bad.payload = "{not json".into();
-        assert_eq!(enqueue(&outbox, &bad, 0).unwrap_err().as_registry_error().unwrap().http_status(), 400);
-        assert!(enqueue(&outbox, &new("", 1, false), 0).is_err());
-        assert!(enqueue(&outbox, &new("a1", u64::MAX, false), 0).is_err());
-        let mut far = new("a1", 1, false);
-        far.release_after_slot = Some(i64::MAX as u64 + 1);
-        assert!(enqueue(&outbox, &far, 0).is_err());
-        // Foreign key.
-        assert_eq!(enqueue(&outbox, &new("nope", 1, false), 0).unwrap_err().as_registry_error().unwrap().http_status(), 500);
-    }
-
-    #[test]
-    fn held_rows_wait_for_release() {
-        let outbox = outbox(3);
-        let held = enqueue(&outbox, &new("a1", 10, true), 0).unwrap();
-        enqueue(&outbox, &new("a1", 20, true), 0).unwrap();
-        assert_eq!(outbox.get(held.delivery_id()).unwrap().status, DeliveryStatus::Held);
-        assert_eq!(outbox.begin_attempt(i64::MAX, &none()).unwrap(), None, "held rows are never claimed");
-
-        assert_eq!(outbox.release_up_to(9, 100).unwrap(), 0);
-        assert_eq!(outbox.release_up_to(10, 100).unwrap(), 1);
-        assert_eq!(outbox.release_up_to(10, 200).unwrap(), 0, "idempotent");
-        let row = outbox.get(held.delivery_id()).unwrap();
-        assert_eq!((row.status, row.next_attempt_at), (DeliveryStatus::Pending, 100));
-        assert_eq!(outbox.release_up_to(1_000, 300).unwrap(), 1);
-        assert!(outbox.release_up_to(u64::MAX, 0).is_err());
-    }
-
-    #[test]
-    fn begin_attempt_records_before_returning_and_leases() {
-        let outbox = outbox(3);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        assert_eq!(outbox.begin_attempt(-1, &none()).unwrap(), None, "not yet due");
-
-        let attempt = outbox.begin_attempt(10, &none()).unwrap().unwrap();
-        assert_eq!((attempt.attempt, attempt.webhook_url.as_str(), attempt.secret.as_str()), (1, URL, SECRET));
-        let row = outbox.get(&id).unwrap();
-        assert_eq!((row.attempts, row.last_attempt_at, row.next_attempt_at), (1, Some(10), 10 + 60_000));
-
-        // Leased: invisible until the lease runs out.
-        assert_eq!(outbox.begin_attempt(10 + 59_999, &none()).unwrap(), None);
-        let again = outbox.begin_attempt(10 + 60_000, &none()).unwrap().unwrap();
-        assert_eq!(again.attempt, 2);
-    }
-
-    #[test]
-    fn begin_attempt_skips_busy_alerts_and_takes_the_oldest() {
-        let outbox = outbox(3);
-        enqueue(&outbox, &new("a1", 1, false), 5).unwrap();
-        enqueue(&outbox, &new("a2", 1, false), 3).unwrap();
-        enqueue(&outbox, &new("a1", 2, false), 1).unwrap();
-        let first = outbox.begin_attempt(10, &none()).unwrap().unwrap();
-        assert_eq!((first.alert_id.as_str(), first.to_slot), ("a1", 2));
-        let busy = HashSet::from(["a1".to_owned()]);
-        let second = outbox.begin_attempt(10, &busy).unwrap().unwrap();
-        assert_eq!(second.alert_id, "a2");
-        let busy = HashSet::from(["a1".to_owned(), "a2".to_owned()]);
-        assert_eq!(outbox.begin_attempt(10, &busy).unwrap(), None);
-    }
-
-    #[test]
-    fn outcomes_are_guarded_by_attempt() {
-        let outbox = outbox(5);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        let first = outbox.begin_attempt(0, &none()).unwrap().unwrap();
-        // The lease expires and attempt 2 is claimed while attempt 1 is
-        // still out: attempt 1's outcome must not land.
-        let second = outbox.begin_attempt(60_000, &none()).unwrap().unwrap();
-        assert_eq!(outbox.record_success(&id, first.attempt, 200, 1).unwrap(), Recorded::Stale);
-        assert_eq!(outbox.record_failure(&id, first.attempt, Some(500), "x", 9).unwrap(), Recorded::Stale);
-        assert_eq!(outbox.get(&id).unwrap().last_status_code, None);
-
-        assert_eq!(outbox.record_success(&id, second.attempt, 204, 70_000).unwrap(), Recorded::Delivered);
-        let row = outbox.get(&id).unwrap();
-        assert_eq!((row.status, row.delivered_at, row.last_status_code), (DeliveryStatus::Delivered, Some(70_000), Some(204)));
-        // Terminal: nothing moves it.
-        assert_eq!(outbox.record_success(&id, second.attempt, 200, 1).unwrap(), Recorded::Stale);
-        assert_eq!(outbox.record_failure(&id, second.attempt, None, "x", 1).unwrap(), Recorded::Stale);
-        assert_eq!(outbox.get(&id).unwrap(), row);
-    }
-
-    #[test]
-    fn failures_retry_until_the_last_attempt() {
-        let outbox = outbox(2);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        let a = outbox.begin_attempt(0, &none()).unwrap().unwrap();
+    fn failure_outcomes() {
         assert_eq!(
-            outbox.record_failure(&id, a.attempt, Some(503), "HTTP 503", 1_000).unwrap(),
-            Recorded::Retrying { next_attempt_at: 1_000 }
+            failure_outcome(1, 3, 9),
+            (Recorded::Retrying { next_attempt_at: 9 }, DeliveryStatus::Pending, Some(9))
         );
-        let row = outbox.get(&id).unwrap();
-        assert_eq!((row.status, row.next_attempt_at, row.last_status_code), (DeliveryStatus::Pending, 1_000, Some(503)));
-        assert_eq!(outbox.begin_attempt(999, &none()).unwrap(), None);
-
-        let b = outbox.begin_attempt(1_000, &none()).unwrap().unwrap();
-        assert_eq!(outbox.record_failure(&id, b.attempt, None, "connection refused", 2_000).unwrap(), Recorded::Failed);
-        let row = outbox.get(&id).unwrap();
-        assert_eq!((row.status, row.attempts, row.last_status_code), (DeliveryStatus::Failed, 2, None));
-        assert_eq!(row.last_error.as_deref(), Some("connection refused"));
-        assert_eq!(outbox.begin_attempt(i64::MAX, &none()).unwrap(), None);
+        assert_eq!(failure_outcome(3, 3, 9), (Recorded::Failed, DeliveryStatus::Failed, None));
     }
 
     #[test]
-    fn an_interrupted_last_attempt_is_failed_not_resent() {
-        let outbox = outbox(1);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        outbox.begin_attempt(0, &none()).unwrap().unwrap();
-        // The process dies here; no outcome is ever recorded. Another row
-        // falls due as the lease ends; the exhausted row is older, so it is
-        // visited first.
-        enqueue(&outbox, &new("a1", 2, false), 60_000).unwrap();
-        let next = outbox.begin_attempt(60_000, &none()).unwrap().unwrap();
-        assert_eq!(next.to_slot, 2, "the exhausted row is skipped");
-        let row = outbox.get(&id).unwrap();
-        assert_eq!((row.status, row.attempts), (DeliveryStatus::Failed, 1));
-        assert!(row.last_error.unwrap().contains("interrupted"));
-    }
-
-    #[test]
-    fn requeue_only_failed_rows() {
-        let outbox = outbox(1);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        let status = |err: ForgeError| err.as_registry_error().unwrap().http_status();
-        assert_eq!(status(outbox.requeue(&id, 0).unwrap_err()), 409);
-        assert_eq!(status(outbox.requeue("dlv_nope", 0).unwrap_err()), 404);
-
-        let a = outbox.begin_attempt(0, &none()).unwrap().unwrap();
-        outbox.record_failure(&id, a.attempt, Some(500), "boom", 0).unwrap();
-        let row = outbox.requeue(&id, 42).unwrap();
-        assert_eq!((row.status, row.attempts, row.next_attempt_at), (DeliveryStatus::Pending, 0, 42));
-        assert_eq!(outbox.begin_attempt(42, &none()).unwrap().unwrap().attempt, 1);
-    }
-
-    #[test]
-    fn last_error_never_holds_secrets_or_urls() {
-        let outbox = outbox(3);
-        let id = enqueue(&outbox, &new("a1", 1, false), 0).unwrap().delivery_id().to_owned();
-        let a = outbox.begin_attempt(0, &none()).unwrap().unwrap();
-        let nasty = format!(
-            "error for {URL}: echoed {SECRET}; path /services/T0/B1/XyZ; query token=abc123\r\n{}",
-            "x".repeat(2 * MAX_ERROR_LEN)
-        );
-        outbox.record_failure(&id, a.attempt, Some(400), &nasty, 1).unwrap();
-        let stored = outbox.get(&id).unwrap().last_error.unwrap();
-        for leak in [SECRET, URL, "hooks.example.com/services", "/services/T0/B1/XyZ", "token=abc123"] {
-            assert!(!stored.contains(leak), "{leak:?} in {stored:?}");
+    fn clean_error_strips_secrets_urls_and_controls() {
+        let nasty = format!("error for {URL}: echoed {SECRET}; path /services/T0/B1/XyZ; query token=abc123\r\n");
+        let cleaned = clean_error(&nasty, URL, SECRET);
+        for leak in [SECRET, URL, "/services/T0/B1/XyZ", "token=abc123"] {
+            assert!(!cleaned.contains(leak), "{leak:?} in {cleaned:?}");
         }
-        assert!(stored.len() <= MAX_ERROR_LEN);
-        assert!(!stored.chars().any(char::is_control), "{stored:?}");
+        assert!(!cleaned.chars().any(char::is_control));
     }
 
     #[test]
@@ -871,63 +887,17 @@ mod tests {
     }
 
     #[test]
-    fn ties_within_one_millisecond_keep_insertion_order() {
-        let outbox = outbox(3);
-        let ids: Vec<String> = (1..=20)
-            .map(|slot| enqueue(&outbox, &new("a1", slot, false), 7).unwrap().delivery_id().to_owned())
-            .collect();
-        let listed: Vec<String> = outbox.list("a1", 20).unwrap().into_iter().map(|d| d.delivery_id).collect();
-        assert_eq!(listed, ids.iter().rev().cloned().collect::<Vec<_>>());
-        let first = outbox.begin_attempt(7, &none()).unwrap().unwrap();
-        assert_eq!(first.delivery_id, ids[0]);
-    }
-
-    #[test]
-    fn list_and_depth() {
-        let outbox = outbox(1);
-        for slot in 1..=3 {
-            enqueue(&outbox, &new("a1", slot, false), slot as i64 * 10).unwrap();
-        }
-        enqueue(&outbox, &new("a2", 1, true), 0).unwrap();
-        let listed = outbox.list("a1", 2).unwrap();
-        assert_eq!(listed.iter().map(|d| d.to_slot).collect::<Vec<_>>(), [3, 2]);
-        assert!(outbox.list("a1", 0).is_err());
-        assert!(outbox.list("a1", MAX_LIST_LIMIT + 1).is_err());
-        assert!(outbox.list("nope", 10).unwrap().is_empty());
-
-        let a = outbox.begin_attempt(100, &none()).unwrap().unwrap();
-        outbox.record_success(&a.delivery_id, a.attempt, 200, 100).unwrap();
-        let b = outbox.begin_attempt(100, &none()).unwrap().unwrap();
-        outbox.record_failure(&b.delivery_id, b.attempt, None, "x", 0).unwrap();
-        assert_eq!(
-            outbox.depth(100).unwrap(),
-            OutboxDepth {
-                held: 1,
-                pending: 1,
-                delivered: 1,
-                failed: 1,
-                oldest_pending_age_ms: Some(70)
-            }
-        );
-        assert_eq!(Outbox::new(Db::open_in_memory(), 1, LEASE).unwrap().depth(0).unwrap(), OutboxDepth::default());
-
-        // The filter comes before the limit.
-        let slots = |status| {
-            outbox.list_with_status("a1", 1, Some(status)).unwrap().iter().map(|d| d.to_slot).collect::<Vec<_>>()
-        };
-        assert_eq!(slots(DeliveryStatus::Delivered), [a.to_slot]);
-        assert_eq!(slots(DeliveryStatus::Failed), [b.to_slot]);
-        assert_eq!(slots(DeliveryStatus::Pending), [3]);
-        assert!(slots(DeliveryStatus::Held).is_empty());
-        assert_eq!(outbox.list_with_status("a2", 10, Some(DeliveryStatus::Held)).unwrap().len(), 1);
-    }
-
-    #[test]
     fn attempt_debug_redacts() {
-        let outbox = outbox(1);
-        enqueue(&outbox, &new("a1", 1, false), 0).unwrap();
-        let a = outbox.begin_attempt(0, &none()).unwrap().unwrap();
-        let shown = format!("{a:?}");
+        let attempt = Attempt {
+            delivery_id: "dlv_x".into(),
+            alert_id: "a".into(),
+            to_slot: 1,
+            payload: "{}".into(),
+            attempt: 1,
+            webhook_url: URL.into(),
+            secret: SECRET.into(),
+        };
+        let shown = format!("{attempt:?}");
         assert!(!shown.contains(SECRET) && !shown.contains("hooks.example.com"), "{shown}");
     }
 }

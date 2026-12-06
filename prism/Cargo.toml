@@ -45,6 +45,10 @@ tokio-util.workspace = true
 async-trait.workspace = true
 governor.workspace = true
 helius = { version = "3.0.1", default-features = false, features = ["rustls"] }
+# stream/: the Yellowstone gRPC slot subscription.
+yellowstone-grpc-client.workspace = true
+yellowstone-grpc-proto.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

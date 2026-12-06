@@ -108,7 +108,8 @@ use crate::alerts::EngineHandle;
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
 use crate::lens_client::{DEFAULT_REQUEST_TIMEOUT, LensApi, LensCallError};
 use crate::metrics::HealthCache;
-use crate::registry::{Registry, RegistryError};
+use crate::coordination::Coordinator;
+use crate::registry::{RegistryError, RegistryStore};
 use crate::webhook::WebhookService;
 use crate::webhook::outbox::REDACTED;
 
@@ -140,7 +141,7 @@ const SECRET_FIELD: &str = "secret";
 /// What every handler gets. Cheap to clone.
 #[derive(Clone)]
 pub struct AppState {
-    pub registry: Arc<Registry>,
+    pub registry: Arc<dyn RegistryStore>,
     pub lens: Arc<dyn LensApi>,
     pub webhook: Arc<WebhookService>,
     pub engine: EngineHandle,
@@ -149,18 +150,37 @@ pub struct AppState {
     pub start_time: Instant,
     /// The last health probes, for `GET /metrics`.
     pub health: Arc<HealthCache<HealthProbes>>,
+    /// This instance's coordinator, when several instances may share the
+    /// database (PostgreSQL). `None` on SQLite.
+    pub coordinator: Option<Coordinator>,
 }
 
 impl AppState {
     /// State for these parts, started now.
     pub fn new(
-        registry: Arc<Registry>,
+        registry: Arc<dyn RegistryStore>,
         lens: Arc<dyn LensApi>,
         webhook: Arc<WebhookService>,
         engine: EngineHandle,
         config: Arc<ForgeConfig>,
     ) -> Self {
-        Self { registry, lens, webhook, engine, config, start_time: Instant::now(), health: Arc::default() }
+        Self {
+            registry,
+            lens,
+            webhook,
+            engine,
+            config,
+            start_time: Instant::now(),
+            health: Arc::default(),
+            coordinator: None,
+        }
+    }
+
+    /// With this instance's coordinator, which `/health` and `/metrics`
+    /// then report on.
+    pub fn with_coordinator(mut self, coordinator: Coordinator) -> Self {
+        self.coordinator = Some(coordinator);
+        self
     }
 }
 
@@ -224,7 +244,12 @@ impl ApiError {
         match err.as_registry_error() {
             // The registry's message is meant for the client; the operation
             // in `err` is plumbing.
-            Some(registry @ (RegistryError::Invalid { .. } | RegistryError::NotFound { .. } | RegistryError::Conflict { .. })) => {
+            Some(
+                registry @ (RegistryError::Invalid { .. }
+                | RegistryError::NotFound { .. }
+                | RegistryError::Conflict { .. }
+                | RegistryError::LeaseLost { .. }),
+            ) => {
                 Self::from_registry(registry)
             }
             Some(RegistryError::Storage(_)) => {
@@ -238,7 +263,7 @@ impl ApiError {
         let kind = match err {
             RegistryError::Invalid { .. } => VALIDATION_ERROR_KIND,
             RegistryError::NotFound { .. } => NOT_FOUND_KIND,
-            RegistryError::Conflict { .. } => CONFLICT_KIND,
+            RegistryError::Conflict { .. } | RegistryError::LeaseLost { .. } => CONFLICT_KIND,
             RegistryError::Storage(_) => STORAGE_ERROR_KIND,
         };
         let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

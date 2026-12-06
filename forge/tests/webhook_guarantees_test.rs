@@ -21,8 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::TempDir;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
 use forge::{
-    DeliveryStatus, NewDelivery, Outbox, Registry, RetryPolicy, SystemClock, WebhookService, WebhookSettings,
+    DeliveryStatus, NewDelivery, SqliteOutbox, SqliteRegistry, RetryPolicy, SystemClock, WebhookService, WebhookSettings,
     signer,
 };
 use serde_json::{Value, json};
@@ -244,27 +246,27 @@ async fn a_delivery_committed_before_a_crash_is_sent_after_restart() {
     let receiver = Receiver::start(|_| Reply::Status(200)).await;
     let dir = TempDir::new();
     let (id, held_id) = {
-        let registry = Registry::open_path(dir.path().join("forge.db")).unwrap();
+        let registry = SqliteRegistry::open_path(dir.path().join("forge.db")).unwrap();
         let alert = create_alert(&registry, "a", &receiver.url("/hook"), SECRET);
         registry
             .db()
             .transaction("fire", |tx| {
-                Registry::advance_progress(tx, &alert, 2)?;
+                SqliteRegistry::advance_progress_in(tx, &alert, 2)?;
                 let new = |slot: u64, hold: bool| NewDelivery {
                     alert_id: alert.clone(),
                     to_slot: slot,
                     payload: json!({"slot": slot}).to_string(),
                     release_after_slot: hold.then_some(slot),
                 };
-                let a = Outbox::enqueue(tx, &new(1, false), T0)?;
-                let b = Outbox::enqueue(tx, &new(2, true), T0)?;
+                let a = SqliteOutbox::enqueue_in(tx, &new(1, false), T0)?;
+                let b = SqliteOutbox::enqueue_in(tx, &new(2, true), T0)?;
                 Ok((a.delivery_id().to_owned(), b.delivery_id().to_owned()))
             })
             .unwrap()
         // Dropped here with no dispatcher and no wake: the "crash".
     };
 
-    let registry = Registry::open_path(dir.path().join("forge.db")).unwrap();
+    let registry = SqliteRegistry::open_path(dir.path().join("forge.db")).unwrap();
     let h = Harness::on(dir, registry, settings(3, &[5]), ManualClock::new(T0));
     let row = h.settled(&id).await;
     assert_eq!((row.status, row.attempts), (DeliveryStatus::Delivered, 1));
@@ -290,7 +292,7 @@ fn a_send_interrupted_by_a_crash_is_retried_after_restart() {
     let receiver_rt = tokio::runtime::Runtime::new().unwrap();
     let receiver = receiver_rt.block_on(Receiver::start(|r| if r.nth == 0 { Reply::Hang } else { Reply::Status(200) }));
     let dir = TempDir::new();
-    let registry = Registry::open_path(dir.path().join("forge.db")).unwrap();
+    let registry = SqliteRegistry::open_path(dir.path().join("forge.db")).unwrap();
     let db = registry.db().clone();
     let clock = ManualClock::new(T0);
     let alert = create_alert(&registry, "a", &receiver.url("/hook"), SECRET);
@@ -304,7 +306,7 @@ fn a_send_interrupted_by_a_crash_is_retried_after_restart() {
             payload: r#"{"slot":1,"note":"in flight at the crash"}"#.into(),
             release_after_slot: None,
         };
-        let id = db.transaction("fire", |tx| service.enqueue(tx, &new)).unwrap().delivery_id().to_owned();
+        let id = service.enqueue(&new).unwrap().delivery_id().to_owned();
         service.wake();
         eventually("the first attempt to reach the receiver", || receiver.count() == 1).await;
         (service, id)
@@ -312,7 +314,7 @@ fn a_send_interrupted_by_a_crash_is_retried_after_restart() {
     first_life.shutdown_background();
     drop(service);
 
-    let outbox = Outbox::new(db.clone(), 3, Duration::from_millis(LEASE_MS as u64)).unwrap();
+    let outbox = SqliteOutbox::new(db.clone(), 3, Duration::from_millis(LEASE_MS as u64)).unwrap();
     let row = outbox.get(&id).unwrap();
     assert_eq!(row.status, DeliveryStatus::Pending);
     assert_eq!((row.attempts, row.last_attempt_at, row.next_attempt_at), (1, Some(T0), T0 + LEASE_MS));
@@ -349,7 +351,7 @@ fn crash_child() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let registry = Registry::open_path(db_path).unwrap();
+        let registry = SqliteRegistry::open_path(db_path).unwrap();
         let _service = WebhookService::start_with(registry.db().clone(), settings(5, &[1]), Arc::new(SystemClock))
             .unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -372,7 +374,7 @@ fn deliveries_survive_a_killed_process() {
 
     let mut ids = vec![];
     {
-        let registry = Registry::open_path(&db_path).unwrap();
+        let registry = SqliteRegistry::open_path(&db_path).unwrap();
         for a in 0..ALERTS {
             let alert = create_alert(&registry, &format!("a{a}"), &receiver.url(&format!("/hook/{a}")), SECRET);
             for slot in 1..=SLOTS {
@@ -383,7 +385,7 @@ fn deliveries_survive_a_killed_process() {
                     release_after_slot: None,
                 };
                 let now = forge::Clock::now_ms(&SystemClock);
-                let id = registry.db().transaction("fire", |tx| Outbox::enqueue(tx, &new, now)).unwrap();
+                let id = registry.db().transaction("fire", |tx| SqliteOutbox::enqueue_in(tx, &new, now)).unwrap();
                 ids.push(id.delivery_id().to_owned());
             }
         }
@@ -407,8 +409,8 @@ fn deliveries_survive_a_killed_process() {
 
     // What the dead process left behind, read before anything else runs:
     // every row, none lost.
-    let registry = Registry::open_path(&db_path).unwrap();
-    let outbox = Outbox::new(registry.db().clone(), 5, Duration::from_millis(LEASE_MS as u64)).unwrap();
+    let registry = SqliteRegistry::open_path(&db_path).unwrap();
+    let outbox = SqliteOutbox::new(registry.db().clone(), 5, Duration::from_millis(LEASE_MS as u64)).unwrap();
     let before: HashMap<String, forge::Delivery> =
         ids.iter().map(|id| (id.clone(), outbox.get(id).unwrap())).collect();
     let delivered_before: Vec<&String> =

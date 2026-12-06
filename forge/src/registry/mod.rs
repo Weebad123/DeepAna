@@ -1,6 +1,18 @@
-//! The registry: one embedded SQLite file holding all of FORGE's state
-//! (saved queries, alerts, the webhook outbox's deliveries, and the alert
-//! engine's target slot).
+//! The registry: FORGE's saved queries, alerts and the alert engine's target
+//! slot, behind the [`RegistryStore`] trait. The webhook outbox's deliveries
+//! live in the same database (see `webhook/outbox.rs`).
+//!
+//! # Backends
+//!
+//! | Backend    | Type                 | Selected by                          |
+//! |------------|----------------------|--------------------------------------|
+//! | SQLite     | [`SqliteRegistry`]   | default (`FORGE_STORAGE=sqlite`)     |
+//! | PostgreSQL | [`PostgresRegistry`] | `FORGE_STORAGE=postgres`             |
+//!
+//! Both behave identically for one FORGE instance: same validation, same
+//! error variants and messages, same ordering. The rest of this page
+//! describes the SQLite backend; `postgres_registry.rs` documents where Postgres
+//! differs in mechanism (never in outcome).
 //!
 //! # One database, one connection
 //!
@@ -14,7 +26,7 @@
 //!
 //! # Opening
 //!
-//! [`Registry::open`]:
+//! [`SqliteRegistry::open`]:
 //!
 //! 1. creates `config.db_path` if missing (its parent directory was checked
 //!    by `config.rs`). On Unix the file is created mode `0600`, since alert
@@ -42,9 +54,11 @@
 //! without string matching.
 
 pub mod alert;
+pub mod postgres_registry;
 pub mod saved_query;
 
 pub use alert::*;
+pub use postgres_registry::PostgresRegistry;
 pub use saved_query::*;
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -57,8 +71,12 @@ use thiserror::Error;
 use tracing::info;
 
 use crate::config::{BoxError, ForgeConfig, ForgeError, ForgeResult};
+use crate::changelog_reader::CheckpointBackend;
+use crate::storage::StorageBackend;
+use crate::storage::lease::{LeaseClaim, LeaseStore, LocalLeaseStore};
+use crate::storage::pg::{PgFailure, PoolState};
 
-/// Suffix of the sidecar file [`Registry::open`] locks.
+/// Suffix of the sidecar file [`SqliteRegistry::open`] locks.
 pub const LOCK_FILE_SUFFIX: &str = ".lock";
 
 /// How long a statement waits on a lock held by another connection.
@@ -148,7 +166,14 @@ pub enum RegistryError {
     #[error("conflict: {reason}")]
     Conflict { reason: String },
 
-    /// SQLite failed, or stored data is unreadable. HTTP 500.
+    /// A leader-only write was refused inside its transaction: the lease it
+    /// names is not held by that instance any more (it expired, or another
+    /// instance took it over). Nothing was written. PostgreSQL only.
+    /// HTTP 409.
+    #[error("{lease} is not held any more; another instance may lead now")]
+    LeaseLost { lease: LeaseClaim },
+
+    /// The database failed, or stored data is unreadable. HTTP 500.
     #[error("storage failure: {0}")]
     Storage(BoxError),
 }
@@ -173,12 +198,16 @@ impl RegistryError {
         Self::Storage(source.into())
     }
 
+    pub fn lease_lost(lease: &LeaseClaim) -> Self {
+        Self::LeaseLost { lease: lease.clone() }
+    }
+
     /// The HTTP status `api/` answers with.
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::Invalid { .. } => 400,
             Self::NotFound { .. } => 404,
-            Self::Conflict { .. } => 409,
+            Self::Conflict { .. } | Self::LeaseLost { .. } => 409,
             Self::Storage(_) => 500,
         }
     }
@@ -190,6 +219,21 @@ impl RegistryError {
 impl From<rusqlite::Error> for RegistryError {
     fn from(err: rusqlite::Error) -> Self {
         Self::storage(err)
+    }
+}
+
+// The Postgres backend's failures map the same way: a storage failure,
+// except where an operation turns a unique violation into a conflict, as
+// the SQLite code does.
+impl From<PgFailure> for RegistryError {
+    fn from(err: PgFailure) -> Self {
+        Self::storage(err)
+    }
+}
+
+impl From<postgres::Error> for RegistryError {
+    fn from(err: postgres::Error) -> Self {
+        Self::storage(PgFailure::from(err))
     }
 }
 
@@ -214,7 +258,7 @@ fn is_unique_violation(err: &rusqlite::Error) -> bool {
 
 /// Slots are `u64`; SQLite integers are `i64`. No real slot comes near the
 /// boundary, but one must never wrap silently.
-pub(crate) fn slot_to_sql(field: &str, slot: u64) -> Result<i64, RegistryError> {
+pub fn slot_to_sql(field: &str, slot: u64) -> Result<i64, RegistryError> {
     i64::try_from(slot).map_err(|_| RegistryError::invalid(field, format!("slot {slot} exceeds {}", i64::MAX)))
 }
 
@@ -222,6 +266,175 @@ pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// RegistryStore
+// ---------------------------------------------------------------------------
+
+/// Everything FORGE stores about saved queries, alerts and the engine, on
+/// any backend. Every error is a [`ForgeError::RegistryError`] carrying a
+/// [`RegistryError`], with the same variant on every backend.
+pub trait RegistryStore: Send + Sync + std::fmt::Debug {
+    /// Which backend this is.
+    fn backend(&self) -> StorageBackend;
+
+    // -- saved queries ------------------------------------------------------
+
+    /// Validate and store a new saved query. A taken name is a
+    /// [`RegistryError::Conflict`].
+    fn create_query(&self, new: NewSavedQuery) -> ForgeResult<SavedQuery>;
+    fn get_query(&self, name: &str) -> ForgeResult<SavedQuery>;
+    /// Every saved query, by name (bytewise).
+    fn list_queries(&self) -> ForgeResult<Vec<SavedQuery>>;
+    fn delete_query(&self, name: &str) -> ForgeResult<()>;
+
+    // -- alerts -------------------------------------------------------------
+
+    /// Validate and store a new alert under a fresh UUID v4. It starts
+    /// enabled with no progress. A taken name is a
+    /// [`RegistryError::Conflict`].
+    fn create_alert(&self, new: NewAlert) -> ForgeResult<Alert>;
+    fn get_alert(&self, id: &str) -> ForgeResult<Alert>;
+    /// Every alert, by name (bytewise).
+    fn list_alerts(&self) -> ForgeResult<Vec<Alert>>;
+    /// Apply the fields set in `update` and re-validate the result. Progress
+    /// and `enabled` are untouched; see [`RegistryStore::set_enabled`].
+    fn update_alert(&self, id: &str, update: AlertUpdate) -> ForgeResult<Alert>;
+    /// Delete an alert and, by cascade, all its deliveries (held and pending
+    /// ones are never sent).
+    fn delete_alert(&self, id: &str) -> ForgeResult<()>;
+
+    // -- alert state --------------------------------------------------------
+
+    /// Enable or disable an alert.
+    ///
+    /// Re-enabling a disabled alert clears `last_evaluated_slot`: otherwise
+    /// an alert switched off for a day would evaluate the whole gap as one
+    /// enormous range. Evaluation restarts from the next event instead.
+    /// Enabling an alert that is already enabled keeps its progress, so a
+    /// retried request cannot reset it.
+    fn set_enabled(&self, id: &str, enabled: bool) -> ForgeResult<Alert>;
+
+    /// Record, in its own transaction, that alert `alert_id` has been
+    /// evaluated through `to_slot` with nothing to deliver. A range that
+    /// fired goes through
+    /// [`OutboxStore::fire_alert`](crate::webhook::OutboxStore::fire_alert)
+    /// instead, which also enqueues the delivery.
+    ///
+    /// Monotonic: a `to_slot` at or behind the stored one is a
+    /// [`RegistryError::Conflict`] and changes nothing. An unknown id is
+    /// [`RegistryError::NotFound`].
+    fn advance_progress(&self, alert_id: &str, to_slot: u64) -> ForgeResult<()>;
+
+    // -- engine state -------------------------------------------------------
+
+    /// The alert engine's target: the highest announced slot LENS has been
+    /// seen to cover. `None` before the engine's first gate.
+    fn engine_target(&self) -> ForgeResult<Option<u64>>;
+    /// Raise the stored engine target to `slot`. Never lowers it.
+    fn raise_engine_target(&self, slot: u64) -> ForgeResult<()>;
+
+    // -- maintenance --------------------------------------------------------
+
+    /// The schema version: `PRAGMA user_version` on SQLite, the highest
+    /// `schema_migrations.version` on PostgreSQL. The same number for the
+    /// same schema.
+    fn schema_version(&self) -> ForgeResult<u32>;
+    /// The backend, schema version and how many alerts and saved queries are
+    /// stored, for `/health`. Counts only; nothing is read.
+    fn stats(&self) -> ForgeResult<RegistryStats>;
+
+    // -- coordination -------------------------------------------------------
+    //
+    // What several instances on one database need. On SQLite, which stays
+    // single-instance, the fenced writes are the plain ones and the leases
+    // live in memory.
+
+    /// The lease primitive (`acquire`, `renew`, `release`) and the instance
+    /// registry of this database; see [`crate::storage::lease`].
+    fn leases(&self) -> Arc<dyn LeaseStore>;
+
+    /// This process's instance id on this database.
+    fn instance_id(&self) -> String;
+
+    /// [`Self::advance_progress`], committed only if `lease` is live when
+    /// the transaction checks it (see [`crate::storage::lease`]). Otherwise
+    /// [`RegistryError::LeaseLost`], and nothing is written.
+    fn advance_progress_fenced(&self, lease: &LeaseClaim, alert_id: &str, to_slot: u64) -> ForgeResult<()> {
+        let _ = lease;
+        self.advance_progress(alert_id, to_slot)
+    }
+
+    /// [`Self::raise_engine_target`], fenced like
+    /// [`Self::advance_progress_fenced`].
+    fn raise_engine_target_fenced(&self, lease: &LeaseClaim, slot: u64) -> ForgeResult<()> {
+        let _ = lease;
+        self.raise_engine_target(slot)
+    }
+
+    /// Where the change-log checkpoint lives when it is shared between
+    /// instances: a row of this database, readable and writable only under
+    /// `lease`. `None` when the checkpoint is a local file (SQLite).
+    fn shared_checkpoint(&self, lease: &LeaseClaim) -> Option<Arc<dyn CheckpointBackend>> {
+        let _ = lease;
+        None
+    }
+
+    /// The connection pool, where there is one.
+    fn pool_state(&self) -> Option<PoolState> {
+        None
+    }
+}
+
+// Shared by both backends, so their rows, errors and messages are the same.
+
+pub(crate) fn query_name_conflict(name: &str) -> RegistryError {
+    RegistryError::conflict(format!("a saved query named {name:?} already exists"))
+}
+
+pub(crate) fn alert_name_conflict(name: &str) -> RegistryError {
+    RegistryError::conflict(format!("an alert named {name:?} already exists"))
+}
+
+pub(crate) fn stale_progress(alert_id: &str, current: Option<i64>, to_slot: u64) -> RegistryError {
+    RegistryError::conflict(format!(
+        "alert {alert_id} is already evaluated through slot {}; {to_slot} does not move it forward",
+        current.unwrap_or_default()
+    ))
+}
+
+/// A validated new alert, as it is first stored.
+pub(crate) fn new_alert_row(new: NewAlert, now: i64) -> Result<Alert, RegistryError> {
+    new.validate()?;
+    Ok(Alert {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: new.name,
+        sql: new.sql,
+        webhook_url: new.webhook_url,
+        secret: new.secret,
+        wait_for_final: new.wait_for_final,
+        enabled: true,
+        last_evaluated_slot: None,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+pub(crate) fn parse_params(name: &str, params_json: &str) -> Result<Vec<ParamSpec>, RegistryError> {
+    serde_json::from_str(params_json)
+        .map_err(|err| RegistryError::storage(format!("saved query {name:?} has unreadable params_json: {err}")))
+}
+
+pub(crate) fn stored_slot(id: &str, slot: Option<i64>) -> Result<Option<u64>, RegistryError> {
+    slot.map(u64::try_from)
+        .transpose()
+        .map_err(|_| RegistryError::storage(format!("alert {id} has a negative last_evaluated_slot")))
+}
+
+pub(crate) fn stored_engine_target(slot: Option<i64>) -> Result<Option<u64>, RegistryError> {
+    slot.map(|slot| u64::try_from(slot).map_err(|_| RegistryError::storage(format!("negative engine target {slot}"))))
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------
@@ -273,13 +486,14 @@ impl Db {
     /// together:
     ///
     /// ```ignore
-    /// db.transaction("fire alert", |tx| {
-    ///     Registry::advance_progress(tx, &alert.id, to_slot)?;
-    ///     webhook.enqueue(tx, &delivery)?;
-    ///     Ok(())
+    /// db.transaction("evaluate alert", |tx| {
+    ///     SqliteRegistry::advance_progress_in(tx, &alert.id, to_slot)?;
+    ///     SqliteOutbox::enqueue_in(tx, &delivery, now_ms)
     /// })?;
-    /// webhook.wake();
     /// ```
+    ///
+    /// (That is [`SqliteOutbox`](crate::webhook::SqliteOutbox)'s
+    /// `fire_alert`.)
     ///
     /// `IMMEDIATE` takes the write lock up front, so the transaction cannot
     /// fail half-way with `SQLITE_BUSY` when it first writes.
@@ -306,25 +520,28 @@ impl std::fmt::Debug for Db {
 }
 
 // ---------------------------------------------------------------------------
-// Registry
+// SqliteRegistry
 // ---------------------------------------------------------------------------
 
-/// FORGE's open database: saved queries, alerts and progress.
+/// The SQLite [`RegistryStore`]: FORGE's open database file.
 #[derive(Debug)]
-pub struct Registry {
+pub struct SqliteRegistry {
     db: Db,
+    /// In-process: SQLite is single-instance.
+    leases: Arc<LocalLeaseStore>,
+    instance_id: String,
     path: PathBuf,
     /// Exclusively locked until dropped.
     _lock: File,
 }
 
-impl Registry {
+impl SqliteRegistry {
     /// Open (or create) `config.db_path()`; see the module docs.
     pub fn open(config: &ForgeConfig) -> ForgeResult<Self> {
         Self::open_path(config.db_path())
     }
 
-    /// [`Registry::open`] on an explicit path. `path`'s parent must exist.
+    /// [`SqliteRegistry::open`] on an explicit path. `path`'s parent must exist.
     pub fn open_path(path: impl AsRef<Path>) -> ForgeResult<Self> {
         let path = path.as_ref().to_path_buf();
         let fail = |operation: &str, err: RegistryError| {
@@ -362,6 +579,8 @@ impl Registry {
 
         Ok(Self {
             db: Db::new(conn),
+            leases: Arc::new(LocalLeaseStore::new()),
+            instance_id: uuid::Uuid::new_v4().to_string(),
             path,
             _lock: lock,
         })
@@ -377,11 +596,53 @@ impl Registry {
         &self.path
     }
 
+    /// Record that alert `alert_id` has been evaluated through `to_slot`,
+    /// inside the caller's transaction `tx`.
+    ///
+    /// Monotonic: the `UPDATE` only matches while the stored slot is NULL or
+    /// below `to_slot`, so it holds across concurrent callers and connections
+    /// with no read-then-write race. A `to_slot` at or behind the stored one
+    /// is a [`RegistryError::Conflict`]. That is an error, not a silent
+    /// no-op, so the `?` in the caller's closure rolls back the whole
+    /// transaction, outbox row included, and a stale evaluation can never
+    /// enqueue a duplicate delivery. An unknown id is
+    /// [`RegistryError::NotFound`].
+    pub fn advance_progress_in(tx: &Transaction<'_>, alert_id: &str, to_slot: u64) -> Result<(), RegistryError> {
+        let slot = slot_to_sql("to_slot", to_slot)?;
+        let changed = tx.execute(
+            "UPDATE alerts SET last_evaluated_slot = ?2, updated_at = ?3
+             WHERE id = ?1 AND (last_evaluated_slot IS NULL OR last_evaluated_slot < ?2)",
+            params![alert_id, slot, unix_now()],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let current: Option<Option<i64>> = tx
+            .query_row("SELECT last_evaluated_slot FROM alerts WHERE id = ?1", [alert_id], |row| row.get(0))
+            .optional()?;
+        match current {
+            None => Err(RegistryError::not_found("alert", alert_id)),
+            Some(current) => Err(stale_progress(alert_id, current, to_slot)),
+        }
+    }
+}
+
+impl RegistryStore for SqliteRegistry {
+    fn backend(&self) -> StorageBackend {
+        StorageBackend::Sqlite
+    }
+
+    fn leases(&self) -> Arc<dyn LeaseStore> {
+        self.leases.clone()
+    }
+
+    fn instance_id(&self) -> String {
+        self.instance_id.clone()
+    }
+
     // -- saved queries ------------------------------------------------------
 
-    /// Validate and store a new saved query. A taken name is a
-    /// [`RegistryError::Conflict`].
-    pub fn create_query(&self, new: NewSavedQuery) -> ForgeResult<SavedQuery> {
+    fn create_query(&self, new: NewSavedQuery) -> ForgeResult<SavedQuery> {
         self.db.with_conn("create query", |conn| {
             new.validate()?;
             let now = unix_now();
@@ -393,7 +654,7 @@ impl Registry {
             )
             .map_err(|err| {
                 if is_unique_violation(&err) {
-                    RegistryError::conflict(format!("a saved query named {:?} already exists", new.name))
+                    query_name_conflict(&new.name)
                 } else {
                     err.into()
                 }
@@ -408,7 +669,7 @@ impl Registry {
         })
     }
 
-    pub fn get_query(&self, name: &str) -> ForgeResult<SavedQuery> {
+    fn get_query(&self, name: &str) -> ForgeResult<SavedQuery> {
         self.db.with_conn("get query", |conn| {
             conn.query_row(
                 "SELECT name, sql, params_json, created_at, updated_at FROM saved_queries WHERE name = ?1",
@@ -420,8 +681,7 @@ impl Registry {
         })
     }
 
-    /// Every saved query, by name.
-    pub fn list_queries(&self) -> ForgeResult<Vec<SavedQuery>> {
+    fn list_queries(&self) -> ForgeResult<Vec<SavedQuery>> {
         self.db.with_conn("list queries", |conn| {
             let mut stmt =
                 conn.prepare("SELECT name, sql, params_json, created_at, updated_at FROM saved_queries ORDER BY name")?;
@@ -430,7 +690,7 @@ impl Registry {
         })
     }
 
-    pub fn delete_query(&self, name: &str) -> ForgeResult<()> {
+    fn delete_query(&self, name: &str) -> ForgeResult<()> {
         self.db.with_conn("delete query", |conn| {
             match conn.execute("DELETE FROM saved_queries WHERE name = ?1", [name])? {
                 0 => Err(RegistryError::not_found("saved query", name)),
@@ -441,25 +701,10 @@ impl Registry {
 
     // -- alerts -------------------------------------------------------------
 
-    /// Validate and store a new alert under a fresh UUID v4. It starts
-    /// enabled with no progress. A taken name is a
-    /// [`RegistryError::Conflict`].
-    pub fn create_alert(&self, new: NewAlert) -> ForgeResult<Alert> {
+    fn create_alert(&self, new: NewAlert) -> ForgeResult<Alert> {
         self.db.with_conn("create alert", |conn| {
-            new.validate()?;
             let now = unix_now();
-            let alert = Alert {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: new.name,
-                sql: new.sql,
-                webhook_url: new.webhook_url,
-                secret: new.secret,
-                wait_for_final: new.wait_for_final,
-                enabled: true,
-                last_evaluated_slot: None,
-                created_at: now,
-                updated_at: now,
-            };
+            let alert = new_alert_row(new, now)?;
             conn.execute(
                 "INSERT INTO alerts (id, name, sql, webhook_url, secret, wait_for_final, enabled,
                                      last_evaluated_slot, created_at, updated_at)
@@ -480,12 +725,11 @@ impl Registry {
         })
     }
 
-    pub fn get_alert(&self, id: &str) -> ForgeResult<Alert> {
+    fn get_alert(&self, id: &str) -> ForgeResult<Alert> {
         self.db.with_conn("get alert", |conn| select_alert(conn, id))
     }
 
-    /// Every alert, by name.
-    pub fn list_alerts(&self) -> ForgeResult<Vec<Alert>> {
+    fn list_alerts(&self) -> ForgeResult<Vec<Alert>> {
         self.db.with_conn("list alerts", |conn| {
             let mut stmt = conn.prepare(&format!("SELECT {ALERT_COLUMNS} FROM alerts ORDER BY name"))?;
             let rows = stmt.query_map([], read_alert)?;
@@ -493,9 +737,7 @@ impl Registry {
         })
     }
 
-    /// Apply the fields set in `update` and re-validate the result. Progress
-    /// and `enabled` are untouched; see [`Registry::set_enabled`].
-    pub fn update_alert(&self, id: &str, update: AlertUpdate) -> ForgeResult<Alert> {
+    fn update_alert(&self, id: &str, update: AlertUpdate) -> ForgeResult<Alert> {
         self.db.transaction("update alert", |tx| {
             let mut alert = select_alert(tx, id)?;
             update.apply_to(&mut alert)?;
@@ -519,9 +761,7 @@ impl Registry {
         })
     }
 
-    /// Delete an alert and, by cascade, all its deliveries (held and pending
-    /// ones are never sent).
-    pub fn delete_alert(&self, id: &str) -> ForgeResult<()> {
+    fn delete_alert(&self, id: &str) -> ForgeResult<()> {
         self.db.with_conn("delete alert", |conn| {
             match conn.execute("DELETE FROM alerts WHERE id = ?1", [id])? {
                 0 => Err(RegistryError::not_found("alert", id)),
@@ -532,14 +772,7 @@ impl Registry {
 
     // -- alert state --------------------------------------------------------
 
-    /// Enable or disable an alert.
-    ///
-    /// Re-enabling a disabled alert clears `last_evaluated_slot`: otherwise
-    /// an alert switched off for a day would evaluate the whole gap as one
-    /// enormous range. Evaluation restarts from the next event instead.
-    /// Enabling an alert that is already enabled keeps its progress, so a
-    /// retried request cannot reset it.
-    pub fn set_enabled(&self, id: &str, enabled: bool) -> ForgeResult<Alert> {
+    fn set_enabled(&self, id: &str, enabled: bool) -> ForgeResult<Alert> {
         self.db.transaction("set alert enabled", |tx| {
             let changed = tx.execute(
                 "UPDATE alerts
@@ -556,57 +789,22 @@ impl Registry {
         })
     }
 
-    /// Record that alert `alert_id` has been evaluated through `to_slot`,
-    /// inside the caller's transaction `tx`.
-    ///
-    /// Monotonic: the `UPDATE` only matches while the stored slot is NULL or
-    /// below `to_slot`, so it holds across concurrent callers and connections
-    /// with no read-then-write race. A `to_slot` at or behind the stored one
-    /// is a [`RegistryError::Conflict`]. That is an error, not a silent
-    /// no-op, so the `?` in the caller's closure rolls back the whole
-    /// transaction, outbox row included, and a stale evaluation can never
-    /// enqueue a duplicate delivery. An unknown id is
-    /// [`RegistryError::NotFound`].
-    pub fn advance_progress(tx: &Transaction<'_>, alert_id: &str, to_slot: u64) -> Result<(), RegistryError> {
-        let slot = slot_to_sql("to_slot", to_slot)?;
-        let changed = tx.execute(
-            "UPDATE alerts SET last_evaluated_slot = ?2, updated_at = ?3
-             WHERE id = ?1 AND (last_evaluated_slot IS NULL OR last_evaluated_slot < ?2)",
-            params![alert_id, slot, unix_now()],
-        )?;
-        if changed == 1 {
-            return Ok(());
-        }
-        let current: Option<Option<i64>> = tx
-            .query_row("SELECT last_evaluated_slot FROM alerts WHERE id = ?1", [alert_id], |row| row.get(0))
-            .optional()?;
-        match current {
-            None => Err(RegistryError::not_found("alert", alert_id)),
-            Some(current) => Err(RegistryError::conflict(format!(
-                "alert {alert_id} is already evaluated through slot {}; {to_slot} does not move it forward",
-                current.unwrap_or_default()
-            ))),
-        }
+    fn advance_progress(&self, alert_id: &str, to_slot: u64) -> ForgeResult<()> {
+        self.db.transaction("advance alert progress", |tx| Self::advance_progress_in(tx, alert_id, to_slot))
     }
 
     // -- engine state -------------------------------------------------------
 
-    /// The alert engine's target: the highest announced slot LENS has been
-    /// seen to cover. `None` before the engine's first gate.
-    pub fn engine_target(&self) -> ForgeResult<Option<u64>> {
+    fn engine_target(&self) -> ForgeResult<Option<u64>> {
         self.db.with_conn("read engine target", |conn| {
             let slot: Option<i64> = conn
                 .query_row("SELECT target_slot FROM engine_state WHERE id = 1", [], |row| row.get(0))
                 .optional()?;
-            slot.map(|slot| {
-                u64::try_from(slot).map_err(|_| RegistryError::storage(format!("negative engine target {slot}")))
-            })
-            .transpose()
+            stored_engine_target(slot)
         })
     }
 
-    /// Raise the stored engine target to `slot`. Never lowers it.
-    pub fn raise_engine_target(&self, slot: u64) -> ForgeResult<()> {
+    fn raise_engine_target(&self, slot: u64) -> ForgeResult<()> {
         self.db.with_conn("raise engine target", |conn| {
             let slot = slot_to_sql("target_slot", slot)?;
             conn.execute(
@@ -621,20 +819,18 @@ impl Registry {
 
     // -- maintenance --------------------------------------------------------
 
-    /// The schema version (`PRAGMA user_version`).
-    pub fn schema_version(&self) -> ForgeResult<u32> {
+    fn schema_version(&self) -> ForgeResult<u32> {
         self.db.with_conn("read schema version", |conn| Ok(user_version(conn)?))
     }
 
-    /// The schema version and how many alerts and saved queries are stored,
-    /// for `/health`. Counts only; nothing is read.
-    pub fn stats(&self) -> ForgeResult<RegistryStats> {
+    fn stats(&self) -> ForgeResult<RegistryStats> {
         self.db.with_conn("read registry stats", |conn| {
             let count = |table: &str| -> Result<u64, RegistryError> {
                 let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))?;
                 Ok(u64::try_from(n).unwrap_or_default())
             };
             Ok(RegistryStats {
+                backend: StorageBackend::Sqlite,
                 schema_version: user_version(conn)?,
                 alerts: count("alerts")?,
                 saved_queries: count("saved_queries")?,
@@ -643,9 +839,11 @@ impl Registry {
     }
 }
 
-/// What [`Registry::stats`] reports.
+/// What [`RegistryStore::stats`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegistryStats {
+    /// `sqlite` or `postgres`.
+    pub backend: StorageBackend,
     pub schema_version: u32,
     pub alerts: u64,
     pub saved_queries: u64,
@@ -708,7 +906,7 @@ fn migrate(conn: &mut Connection) -> Result<u32, RegistryError> {
 
 fn name_conflict(err: rusqlite::Error, name: &str) -> RegistryError {
     if is_unique_violation(&err) {
-        RegistryError::conflict(format!("an alert named {name:?} already exists"))
+        alert_name_conflict(name)
     } else {
         err.into()
     }
@@ -717,13 +915,9 @@ fn name_conflict(err: rusqlite::Error, name: &str) -> RegistryError {
 fn read_query(row: &Row<'_>) -> rusqlite::Result<Result<SavedQuery, RegistryError>> {
     let name: String = row.get(0)?;
     let params_json: String = row.get(2)?;
-    let params = match serde_json::from_str(&params_json) {
+    let params = match parse_params(&name, &params_json) {
         Ok(params) => params,
-        Err(err) => {
-            return Ok(Err(RegistryError::storage(format!(
-                "saved query {name:?} has unreadable params_json: {err}"
-            ))));
-        }
+        Err(err) => return Ok(Err(err)),
     };
     Ok(Ok(SavedQuery {
         name,
@@ -734,7 +928,7 @@ fn read_query(row: &Row<'_>) -> rusqlite::Result<Result<SavedQuery, RegistryErro
     }))
 }
 
-const ALERT_COLUMNS: &str = "id, name, sql, webhook_url, secret, wait_for_final, enabled, last_evaluated_slot, \
+pub(crate) const ALERT_COLUMNS: &str = "id, name, sql, webhook_url, secret, wait_for_final, enabled, last_evaluated_slot, \
                              created_at, updated_at";
 
 fn select_alert(conn: &Connection, id: &str) -> Result<Alert, RegistryError> {
@@ -746,11 +940,9 @@ fn select_alert(conn: &Connection, id: &str) -> Result<Alert, RegistryError> {
 fn read_alert(row: &Row<'_>) -> rusqlite::Result<Result<Alert, RegistryError>> {
     let id: String = row.get(0)?;
     let last: Option<i64> = row.get(7)?;
-    let last_evaluated_slot = match last.map(u64::try_from).transpose() {
+    let last_evaluated_slot = match stored_slot(&id, last) {
         Ok(slot) => slot,
-        Err(_) => {
-            return Ok(Err(RegistryError::storage(format!("alert {id} has a negative last_evaluated_slot"))));
-        }
+        Err(err) => return Ok(Err(err)),
     };
     Ok(Ok(Alert {
         id,
@@ -805,7 +997,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("forge-engine-target-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let registry = Registry::open_path(dir.join("forge.db")).unwrap();
+        let registry = SqliteRegistry::open_path(dir.join("forge.db")).unwrap();
         assert_eq!(registry.engine_target().unwrap(), None);
         registry.raise_engine_target(100).unwrap();
         registry.raise_engine_target(90).unwrap();
@@ -813,7 +1005,10 @@ mod tests {
         registry.raise_engine_target(120).unwrap();
         assert_eq!(registry.engine_target().unwrap(), Some(120));
         let stats = registry.stats().unwrap();
-        assert_eq!(stats, RegistryStats { schema_version: MIGRATIONS.len() as u32, alerts: 0, saved_queries: 0 });
+        assert_eq!(
+            stats,
+            RegistryStats { backend: StorageBackend::Sqlite, schema_version: MIGRATIONS.len() as u32, alerts: 0, saved_queries: 0 }
+        );
         assert!(registry.raise_engine_target(u64::MAX).is_err());
         drop(registry);
         let _ = std::fs::remove_dir_all(&dir);

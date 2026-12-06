@@ -19,14 +19,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use common::TempDir;
-use forge::{Enqueued, ForgeError, NewAlert, NewDelivery, Outbox, Registry, RegistryError};
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
+use forge::{Enqueued, ForgeError, NewAlert, NewDelivery, SqliteOutbox, SqliteRegistry, RegistryError};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-fn open(dir: &TempDir) -> Registry {
-    Registry::open_path(dir.path().join("forge.db")).unwrap()
+fn open(dir: &TempDir) -> SqliteRegistry {
+    SqliteRegistry::open_path(dir.path().join("forge.db")).unwrap()
 }
 
-fn create_alert(registry: &Registry, name: &str) -> String {
+fn create_alert(registry: &SqliteRegistry, name: &str) -> String {
     registry
         .create_alert(NewAlert {
             name: name.into(),
@@ -50,13 +52,13 @@ fn delivery(alert_id: &str, slot: u64) -> NewDelivery {
 
 /// One pending row for the fired range.
 fn enqueue(tx: &Transaction<'_>, alert_id: &str, slot: u64) -> Result<Enqueued, RegistryError> {
-    Outbox::enqueue(tx, &delivery(alert_id, slot), 0)
+    SqliteOutbox::enqueue_in(tx, &delivery(alert_id, slot), 0)
 }
 
 /// The unit under test, as the evaluator runs it.
-fn fire(registry: &Registry, alert_id: &str, to_slot: u64) -> Result<(), ForgeError> {
+fn fire(registry: &SqliteRegistry, alert_id: &str, to_slot: u64) -> Result<(), ForgeError> {
     registry.db().transaction("fire alert", |tx| {
-        Registry::advance_progress(tx, alert_id, to_slot)?;
+        SqliteRegistry::advance_progress_in(tx, alert_id, to_slot)?;
         enqueue(tx, alert_id, to_slot)?;
         Ok(())
     })
@@ -81,7 +83,7 @@ fn state_of(conn: &Connection, alert_id: &str) -> State {
     State { slot, deliveries }
 }
 
-fn state(registry: &Registry, alert_id: &str) -> State {
+fn state(registry: &SqliteRegistry, alert_id: &str) -> State {
     registry.db().with_conn("state", |conn| Ok(state_of(conn, alert_id))).unwrap()
 }
 
@@ -119,8 +121,8 @@ fn a_failed_delivery_insert_rolls_back_the_advance() {
     let err = registry
         .db()
         .transaction("fire", |tx| {
-            Registry::advance_progress(tx, &id, 20)?;
-            Outbox::enqueue(tx, &NewDelivery { payload: "not json".into(), ..delivery(&id, 20) }, 0)
+            SqliteRegistry::advance_progress_in(tx, &id, 20)?;
+            SqliteOutbox::enqueue_in(tx, &NewDelivery { payload: "not json".into(), ..delivery(&id, 20) }, 0)
         })
         .unwrap_err();
     assert_eq!(status(err), 400);
@@ -141,7 +143,7 @@ fn a_delivery_for_a_vanished_alert_rolls_back() {
     let err = registry
         .db()
         .transaction("fire", |tx| {
-            Registry::advance_progress(tx, &id, 5)?;
+            SqliteRegistry::advance_progress_in(tx, &id, 5)?;
             enqueue(tx, "no-such-alert", 5)
         })
         .unwrap_err();
@@ -165,7 +167,7 @@ fn a_stale_advance_rolls_back_an_already_inserted_delivery() {
             .db()
             .transaction("fire", |tx| {
                 enqueue(tx, &id, stale)?;
-                Registry::advance_progress(tx, &id, stale)
+                SqliteRegistry::advance_progress_in(tx, &id, stale)
             })
             .unwrap_err();
         assert_eq!(status(err), 409, "{stale}");
@@ -182,7 +184,7 @@ fn an_error_after_both_writes_rolls_back_both() {
     let err = registry
         .db()
         .transaction("fire", |tx| {
-            Registry::advance_progress(tx, &id, 7)?;
+            SqliteRegistry::advance_progress_in(tx, &id, 7)?;
             enqueue(tx, &id, 7)?;
             // Both writes are visible inside the transaction...
             assert_eq!(state_of(tx, &id), State { slot: Some(7), deliveries: 1 });
@@ -203,7 +205,7 @@ fn a_panic_after_both_writes_rolls_back_both_and_the_db_stays_usable() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = registry.db().transaction("fire", |tx| {
-            Registry::advance_progress(tx, &id, 7)?;
+            SqliteRegistry::advance_progress_in(tx, &id, 7)?;
             enqueue(tx, &id, 7)?;
             panic!("evaluator bug");
             #[allow(unreachable_code)]
@@ -235,10 +237,10 @@ fn crash_child() {
     let Some(dir) = std::env::var_os(CRASH_DIR_VAR) else {
         return;
     };
-    let registry = Registry::open_path(std::path::Path::new(&dir).join("forge.db")).unwrap();
+    let registry = SqliteRegistry::open_path(std::path::Path::new(&dir).join("forge.db")).unwrap();
     let id = registry.list_alerts().unwrap().remove(0).id;
     let _ = registry.db().transaction("fire", |tx| {
-        Registry::advance_progress(tx, &id, 99)?;
+        SqliteRegistry::advance_progress_in(tx, &id, 99)?;
         enqueue(tx, &id, 99)?;
         std::process::abort();
         #[allow(unreachable_code)]

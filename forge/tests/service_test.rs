@@ -7,7 +7,9 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::Fixture;
-use forge::Registry;
+#[allow(unused_imports)]
+use forge::{OutboxStore as _, RegistryStore as _};
+use forge::SqliteRegistry;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -52,10 +54,10 @@ async fn wait_releases_the_registry_lock_once_the_routers_are_gone() {
     let token = CancellationToken::new();
     let forge = forge::start(config.clone(), token.clone()).await.unwrap();
     // Held while FORGE runs.
-    assert!(Registry::open(&config).is_err(), "a second FORGE must not open the same database");
+    assert!(SqliteRegistry::open(&config).is_err(), "a second FORGE must not open the same database");
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), forge.wait()).await.unwrap().unwrap();
-    Registry::open(&config).expect("the lock is released after wait");
+    SqliteRegistry::open(&config).expect("the lock is released after wait");
 }
 
 #[tokio::test]

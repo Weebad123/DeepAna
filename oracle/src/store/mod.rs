@@ -1,5 +1,16 @@
-//! The store: one embedded SQLite file (`oracle.db`) holding all of ORACLE's
-//! own state. Everything else ORACLE knows comes from LENS on demand.
+//! The store: all of ORACLE's own state, behind the [`OracleStore`] trait.
+//! Everything else ORACLE knows comes from LENS on demand.
+//!
+//! | Backend    | Type                    | Selected by                     |
+//! |------------|-------------------------|---------------------------------|
+//! | SQLite     | [`SqliteOracleStore`]   | default (`ORACLE_STORAGE=sqlite`), one file (`oracle.db`) |
+//! | PostgreSQL | [`PostgresOracleStore`] | `ORACLE_STORAGE=postgres`       |
+//!
+//! Callers hold a [`Store`]: a cheap, cloneable `Arc<dyn OracleStore>`.
+//! Both backends judge, store and order identically for one ORACLE
+//! instance and return the same [`StoreError`] variant for every outcome.
+//! The rest of this page describes the rules and the SQLite backend;
+//! `postgres_store.rs` lists where PostgreSQL differs in mechanism.
 //!
 //! | Table               | Holds                                                      |
 //! |---------------------|------------------------------------------------------------|
@@ -9,7 +20,7 @@
 //!
 //! # Scan commits
 //!
-//! A detector scans a range of buckets and calls [`Store::commit_scan`] with
+//! A detector scans a range of buckets and calls [`OracleStore::commit_scan`] with
 //! its findings and the last bucket it evaluated. The anomalies and the
 //! progress commit in **one transaction**, as FORGE's alert progress and
 //! outbox row do. A crash can therefore never leave progress recorded without
@@ -43,12 +54,12 @@
 //! Devnet is reset from time to time. When PRISM restarts from a low slot,
 //! bucket numbers go backwards while the stored progress stays high, so
 //! every new scan is "stale" and is refused. The refusal names
-//! [`Store::reset_progress`], the operator remedy: it deletes the metric's
+//! [`OracleStore::reset_progress`], the operator remedy: it deletes the metric's
 //! progress row, so the next scan baselines again. Stored anomalies are kept.
 //! If old-ledger anomalies are still present when the new ledger reaches the
 //! same bucket numbers, the new findings at those keys are reported as
 //! duplicates in [`ScanCommit::duplicates`]; prune them first with
-//! [`Store::prune_anomalies_before`] if the history is not wanted.
+//! [`OracleStore::prune_anomalies_before`] if the history is not wanted.
 //!
 //! # Storage rules
 //!
@@ -62,7 +73,7 @@
 //!
 //! # Opening
 //!
-//! [`Store::open`]:
+//! [`SqliteOracleStore::open_path`]:
 //!
 //! 1. takes an exclusive advisory lock on the sidecar `{db_path}.lock`, so
 //!    two ORACLE processes never run detectors against one database,
@@ -77,7 +88,7 @@
 //!
 //! `synchronous = FULL` costs one fsync per commit. Detectors commit about
 //! once per metric per minute, so that is negligible, and in exchange a scan
-//! that [`Store::commit_scan`] reported as committed survives power loss.
+//! that [`OracleStore::commit_scan`] reported as committed survives power loss.
 //!
 //! # Migrations
 //!
@@ -107,8 +118,14 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::config::{BoxError, OracleConfig, OracleError, OracleResult};
+use forge::storage::StorageBackend;
+use forge::storage::lease::{LeaseClaim, LeaseStore, LocalLeaseStore};
+use forge::storage::pg::{PgFailure, PoolState};
 
-/// Suffix of the sidecar file [`Store::open`] locks.
+pub mod postgres_store;
+pub use postgres_store::PostgresOracleStore;
+
+/// Suffix of the sidecar file [`SqliteOracleStore::open_path`] locks.
 pub const LOCK_FILE_SUFFIX: &str = ".lock";
 
 /// How long a statement waits on a lock held by another connection.
@@ -206,7 +223,13 @@ pub enum StoreError {
     #[error("conflict: {reason}")]
     Conflict { reason: String },
 
-    /// SQLite failed, or stored data is unreadable. HTTP 500.
+    /// A leader-only write was refused inside its transaction: the lease it
+    /// names is not held by that instance any more. Nothing was written.
+    /// PostgreSQL only. HTTP 409.
+    #[error("{lease} is not held any more; another instance may run this now")]
+    LeaseLost { lease: LeaseClaim },
+
+    /// The database failed, or stored data is unreadable. HTTP 500.
     #[error("storage failure: {0}")]
     Storage(BoxError),
 }
@@ -231,7 +254,7 @@ impl StoreError {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::Invalid { .. } => 400,
-            Self::Conflict { .. } => 409,
+            Self::Conflict { .. } | Self::LeaseLost { .. } => 409,
             Self::Storage(_) => 500,
         }
     }
@@ -243,6 +266,20 @@ impl StoreError {
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         Self::storage(err)
+    }
+}
+
+// The Postgres backend's failures map the same way: always a storage
+// failure, as SQLite's are.
+impl From<PgFailure> for StoreError {
+    fn from(err: PgFailure) -> Self {
+        Self::storage(err)
+    }
+}
+
+impl From<postgres::Error> for StoreError {
+    fn from(err: postgres::Error) -> Self {
+        Self::storage(PgFailure::from(err))
     }
 }
 
@@ -258,13 +295,13 @@ impl OracleError {
 
 /// Slots and buckets are `u64`; SQLite integers are `i64`. No real value
 /// comes near the boundary, but one must never wrap silently.
-fn to_sql(field: &str, value: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_sql(field: &str, value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::invalid(field, format!("{value} exceeds {}", i64::MAX)))
 }
 
 /// The reverse of [`to_sql`], for values read back. The schema's CHECKs keep
 /// them non-negative, so a failure means the file was edited by hand.
-fn from_sql(what: &str, value: i64) -> Result<u64, StoreError> {
+pub(crate) fn from_sql(what: &str, value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::storage(format!("stored {what} {value} is negative")))
 }
 
@@ -277,7 +314,7 @@ pub fn unix_now_ms() -> i64 {
 
 /// `limit` capped at [`MAX_LIST_LIMIT`]. Zero is a caller bug, not a request
 /// for nothing.
-fn clamp_limit(limit: usize) -> Result<i64, StoreError> {
+pub(crate) fn clamp_limit(limit: usize) -> Result<i64, StoreError> {
     if limit == 0 {
         return Err(StoreError::invalid("limit", "must be at least 1"));
     }
@@ -327,7 +364,7 @@ impl std::fmt::Display for AnomalyKind {
     }
 }
 
-/// One finding, as a detector hands it to [`Store::commit_scan`]. The metric
+/// One finding, as a detector hands it to [`OracleStore::commit_scan`]. The metric
 /// is the scan's, so it is not repeated here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAnomaly {
@@ -431,7 +468,7 @@ pub struct Anomaly {
     pub detected_at: i64,
 }
 
-/// Which anomalies [`Store::list_anomalies`] returns. Unset filters match
+/// Which anomalies [`OracleStore::list_anomalies`] returns. Unset filters match
 /// everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnomalyFilter {
@@ -460,7 +497,7 @@ impl Default for AnomalyFilter {
     }
 }
 
-/// What one [`Store::commit_scan`] did.
+/// What one [`OracleStore::commit_scan`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ScanCommit {
     /// Anomalies newly stored.
@@ -493,9 +530,11 @@ pub struct Digest {
     pub created_at: i64,
 }
 
-/// What [`Store::stats`] reports, for `/health`.
+/// What [`OracleStore::stats`] reports, for `/health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
+    /// `sqlite` or `postgres`.
+    pub backend: StorageBackend,
     pub schema_version: u32,
     pub anomalies: u64,
     /// Metrics with stored progress.
@@ -565,7 +604,7 @@ fn check_finite(field: &str, value: f64) -> Result<(), StoreError> {
 }
 
 /// `value` as compact JSON, if it is an object of at most `max_bytes`.
-fn serialize_object(field: &str, value: &serde_json::Value, max_bytes: usize) -> Result<String, StoreError> {
+pub(crate) fn serialize_object(field: &str, value: &serde_json::Value, max_bytes: usize) -> Result<String, StoreError> {
     if !value.is_object() {
         return Err(StoreError::invalid(field, "must be a JSON object"));
     }
@@ -581,33 +620,33 @@ fn serialize_object(field: &str, value: &serde_json::Value, max_bytes: usize) ->
 
 /// An anomaly that passed validation, with its values ready to bind.
 #[derive(Debug, Clone)]
-struct PreparedAnomaly {
-    subject: String,
-    bucket: u64,
-    sql_bucket: i64,
-    start_slot: i64,
-    end_slot: i64,
-    kind: &'static str,
-    value: f64,
-    baseline: Option<f64>,
-    scale: Option<f64>,
-    score: f64,
-    detail: Option<String>,
+pub(crate) struct PreparedAnomaly {
+    pub(crate) subject: String,
+    pub(crate) bucket: u64,
+    pub(crate) sql_bucket: i64,
+    pub(crate) start_slot: i64,
+    pub(crate) end_slot: i64,
+    pub(crate) kind: &'static str,
+    pub(crate) value: f64,
+    pub(crate) baseline: Option<f64>,
+    pub(crate) scale: Option<f64>,
+    pub(crate) score: f64,
+    pub(crate) detail: Option<String>,
 }
 
 /// A whole scan that passed validation.
 #[derive(Debug, Clone)]
-struct PreparedScan {
-    metric: String,
-    progress_bucket: u64,
-    sql_progress: i64,
-    rows: Vec<PreparedAnomaly>,
+pub(crate) struct PreparedScan {
+    pub(crate) metric: String,
+    pub(crate) progress_bucket: u64,
+    pub(crate) sql_progress: i64,
+    pub(crate) rows: Vec<PreparedAnomaly>,
 }
 
 impl PreparedScan {
     /// Every check that needs no database, so an invalid row anywhere in the
     /// batch rejects the batch before the write lock is taken.
-    fn new(metric: &str, anomalies: &[NewAnomaly], progress_bucket: u64) -> Result<Self, StoreError> {
+    pub(crate) fn new(metric: &str, anomalies: &[NewAnomaly], progress_bucket: u64) -> Result<Self, StoreError> {
         validate_metric("metric", metric)?;
         let sql_progress = to_sql("progress_bucket", progress_bucket)?;
         if anomalies.len() > MAX_ANOMALIES_PER_SCAN {
@@ -665,14 +704,20 @@ impl PreparedScan {
 
 /// How a scan relates to the stored progress; see the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanMode {
+pub(crate) enum ScanMode {
     Advance,
     Replay,
 }
 
 /// Judge `scan` against the stored progress, inside `tx`.
 fn check_progress(tx: &Transaction<'_>, scan: &PreparedScan) -> Result<ScanMode, StoreError> {
-    let Some(stored) = read_progress(tx, &scan.metric)? else {
+    judge_scan(scan, read_progress(tx, &scan.metric)?)
+}
+
+/// Judge `scan` against the stored progress `stored`; see the module docs.
+/// Shared by both backends.
+pub(crate) fn judge_scan(scan: &PreparedScan, stored: Option<u64>) -> Result<ScanMode, StoreError> {
+    let Some(stored) = stored else {
         return Ok(ScanMode::Advance);
     };
     let (metric, requested) = (&scan.metric, scan.progress_bucket);
@@ -735,17 +780,7 @@ fn finish_scan(
     now: i64,
 ) -> Result<ScanCommit, StoreError> {
     match mode {
-        ScanMode::Replay => {
-            if inserted > 0 {
-                // Rolls back the rows just inserted.
-                return Err(StoreError::conflict(format!(
-                    "metric {:?} is already evaluated through bucket {}; a replay of that scan would add {inserted} \
-                     new anomalies, but a scan that does not advance progress may only repeat stored ones",
-                    scan.metric, scan.progress_bucket
-                )));
-            }
-            Ok(ScanCommit { inserted, duplicates, progress_advanced: false })
-        }
+        ScanMode::Replay => replay_commit(scan, inserted, duplicates),
         ScanMode::Advance => {
             // The WHERE repeats `check_progress`'s rule in SQL, so progress
             // cannot move backwards even if the two ever disagree.
@@ -755,14 +790,111 @@ fn finish_scan(
                  WHERE excluded.bucket > detector_progress.bucket",
                 params![scan.metric, scan.sql_progress, now],
             )?;
-            if changed != 1 {
-                return Err(StoreError::storage(format!(
-                    "progress for metric {:?} did not advance to {}",
-                    scan.metric, scan.progress_bucket
-                )));
-            }
-            Ok(ScanCommit { inserted, duplicates, progress_advanced: true })
+            advance_commit(scan, changed, inserted, duplicates)
         }
+    }
+}
+
+/// A replay's outcome: accepted only if it added nothing (a conflict rolls
+/// back the rows just inserted). Shared by both backends.
+pub(crate) fn replay_commit(scan: &PreparedScan, inserted: usize, duplicates: usize) -> Result<ScanCommit, StoreError> {
+    if inserted > 0 {
+        return Err(StoreError::conflict(format!(
+            "metric {:?} is already evaluated through bucket {}; a replay of that scan would add {inserted} \
+             new anomalies, but a scan that does not advance progress may only repeat stored ones",
+            scan.metric, scan.progress_bucket
+        )));
+    }
+    Ok(ScanCommit { inserted, duplicates, progress_advanced: false })
+}
+
+/// An advancing scan's outcome, given how many progress rows its guarded
+/// upsert changed. Shared by both backends.
+pub(crate) fn advance_commit(
+    scan: &PreparedScan,
+    changed: usize,
+    inserted: usize,
+    duplicates: usize,
+) -> Result<ScanCommit, StoreError> {
+    if changed != 1 {
+        return Err(StoreError::storage(format!(
+            "progress for metric {:?} did not advance to {}",
+            scan.metric, scan.progress_bucket
+        )));
+    }
+    Ok(ScanCommit { inserted, duplicates, progress_advanced: true })
+}
+
+/// What a digest insert binds, validated. Shared by both backends.
+pub(crate) fn prepare_digest(start_slot: u64, end_slot: u64, body: &serde_json::Value) -> Result<(i64, i64, String), StoreError> {
+    let start = to_sql("start_slot", start_slot)?;
+    let end = to_sql("end_slot", end_slot)?;
+    if start_slot > end_slot {
+        return Err(StoreError::invalid("end_slot", format!("{end_slot} is before start_slot {start_slot}")));
+    }
+    Ok((start, end, serialize_object("body", body, MAX_DIGEST_BYTES)?))
+}
+
+/// An anomaly row, from its stored values. Shared by both backends.
+pub(crate) fn build_anomaly(
+    id: i64,
+    metric: String,
+    subject: String,
+    (bucket, start_slot, end_slot): (i64, i64, i64),
+    kind: &str,
+    (value, baseline, scale, score): (f64, Option<f64>, Option<f64>, f64),
+    detail: Option<String>,
+    detected_at: i64,
+) -> Result<Anomaly, StoreError> {
+    let kind = AnomalyKind::from_name(kind)
+        .ok_or_else(|| StoreError::storage(format!("anomaly {id} has unknown kind {kind:?}")))?;
+    let detail = detail
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| StoreError::storage(format!("anomaly {id} has unreadable detail: {err}")))?;
+    Ok(Anomaly {
+        id,
+        metric,
+        subject,
+        bucket: from_sql("bucket", bucket)?,
+        start_slot: from_sql("start_slot", start_slot)?,
+        end_slot: from_sql("end_slot", end_slot)?,
+        kind,
+        value,
+        baseline,
+        scale,
+        score,
+        detail,
+        detected_at,
+    })
+}
+
+/// A digest row, from its stored values. Shared by both backends.
+pub(crate) fn build_digest(id: i64, start_slot: i64, end_slot: i64, body: &str, created_at: i64) -> Result<Digest, StoreError> {
+    Ok(Digest {
+        id,
+        start_slot: from_sql("start_slot", start_slot)?,
+        end_slot: from_sql("end_slot", end_slot)?,
+        body: serde_json::from_str(body)
+            .map_err(|err| StoreError::storage(format!("digest {id} has an unreadable body: {err}")))?,
+        created_at,
+    })
+}
+
+pub(crate) fn log_commit(metric: &str, progress_bucket: u64, commit: &ScanCommit) {
+    debug!(
+        metric,
+        progress_bucket,
+        inserted = commit.inserted,
+        duplicates = commit.duplicates,
+        progress_advanced = commit.progress_advanced,
+        "scan committed"
+    );
+}
+
+pub(crate) fn log_reset(metric: &str, cleared: Option<u64>) {
+    if let Some(bucket) = cleared {
+        warn!(metric, bucket, "detector progress reset");
     }
 }
 
@@ -781,33 +913,204 @@ fn read_progress(conn: &Connection, metric: &str) -> Result<Option<u64>, StoreEr
 }
 
 // ---------------------------------------------------------------------------
+// OracleStore
+// ---------------------------------------------------------------------------
+
+/// Everything ORACLE stores, on any backend. Every error is an
+/// [`OracleError::StoreError`] carrying a [`StoreError`], with the same
+/// variant on every backend.
+pub trait OracleStore: Send + Sync + std::fmt::Debug {
+    /// Which backend this is.
+    fn backend(&self) -> StorageBackend;
+
+    /// Store a scan's anomalies and advance `metric`'s progress to
+    /// `progress_bucket`, all in one transaction. See the module docs for how
+    /// the commit is judged against the stored progress.
+    ///
+    /// Every anomaly is validated first, and every anomaly's bucket must be
+    /// at most `progress_bucket`. Any failure, at any stage, writes nothing.
+    fn commit_scan(&self, metric: &str, anomalies: &[NewAnomaly], progress_bucket: u64) -> OracleResult<ScanCommit>;
+
+    /// The last bucket `metric` has fully evaluated; `None` before its first
+    /// scan, or after [`OracleStore::reset_progress`].
+    fn progress(&self, metric: &str) -> OracleResult<Option<u64>>;
+
+    /// Every metric's progress, by metric name (bytewise).
+    fn list_progress(&self) -> OracleResult<Vec<DetectorProgress>>;
+
+    /// Forget `metric`'s progress, so its next scan baselines again. The
+    /// remedy for a ledger reset (see the module docs). Anomalies are kept.
+    /// Returns the progress that was cleared, `None` if there was none.
+    fn reset_progress(&self, metric: &str) -> OracleResult<Option<u64>>;
+
+    /// Anomalies matching `filter`, newest bucket first, then newest id
+    /// first. At most `filter.limit` rows, capped at [`MAX_LIST_LIMIT`].
+    fn list_anomalies(&self, filter: &AnomalyFilter) -> OracleResult<Vec<Anomaly>>;
+
+    /// Delete anomalies detected before `unix_ms` (strictly). Returns how many
+    /// were removed. Progress is untouched.
+    fn prune_anomalies_before(&self, unix_ms: i64) -> OracleResult<u64>;
+
+    /// Store a digest for `start_slot..=end_slot`. `body` must be a JSON
+    /// object of at most [`MAX_DIGEST_BYTES`] serialised. Returns whether a
+    /// new row was created; a range already stored keeps its first body.
+    fn insert_digest(&self, start_slot: u64, end_slot: u64, body: &serde_json::Value) -> OracleResult<bool>;
+
+    /// The most recently stored digest.
+    fn latest_digest(&self) -> OracleResult<Option<Digest>> {
+        Ok(self.list_digests(1)?.pop())
+    }
+
+    /// Up to `limit` digests (capped at [`MAX_LIST_LIMIT`]), most recently
+    /// stored first.
+    ///
+    /// Ordered by insertion, not by slot: after a ledger reset the newest
+    /// digest covers the lowest slots.
+    fn list_digests(&self, limit: usize) -> OracleResult<Vec<Digest>>;
+
+    /// Delete digests stored before `unix_ms` (strictly). Returns how many
+    /// were removed.
+    fn prune_digests_before(&self, unix_ms: i64) -> OracleResult<u64>;
+
+    /// The schema version: `PRAGMA user_version` on SQLite, the highest
+    /// `schema_migrations.version` on PostgreSQL. The same number for the
+    /// same schema.
+    fn schema_version(&self) -> OracleResult<u32>;
+
+    /// The backend, row counts and the anomaly time span, for `/health`.
+    fn stats(&self) -> OracleResult<StoreStats>;
+
+    // -- coordination -------------------------------------------------------
+    //
+    // What several ORACLE instances on one database need. On SQLite, which
+    // stays single-instance, the fenced writes are the plain ones and the
+    // leases live in memory.
+
+    /// The lease primitive (`acquire`, `renew`, `release`) and the instance
+    /// registry of this database; see `forge::storage::lease`.
+    fn leases(&self) -> Arc<dyn LeaseStore>;
+
+    /// This process's instance id on this database.
+    fn instance_id(&self) -> String;
+
+    /// [`Self::commit_scan`] by the instance running `metric`'s detector:
+    /// committed only if `lease` is live when the transaction checks it,
+    /// first thing. Otherwise [`StoreError::LeaseLost`], and nothing is
+    /// written: an instance that was frozen past its lease and woke up
+    /// cannot commit a scan another instance has since redone. `lease` must
+    /// be the detector's own (`detector/<metric>`); any other is
+    /// [`StoreError::Invalid`].
+    fn commit_scan_fenced(
+        &self,
+        lease: &LeaseClaim,
+        metric: &str,
+        anomalies: &[NewAnomaly],
+        progress_bucket: u64,
+    ) -> OracleResult<ScanCommit> {
+        let _ = lease;
+        self.commit_scan(metric, anomalies, progress_bucket)
+    }
+
+    /// [`Self::insert_digest`] by the instance running the digest
+    /// scheduler, fenced like [`Self::commit_scan_fenced`].
+    fn insert_digest_fenced(
+        &self,
+        lease: &LeaseClaim,
+        start_slot: u64,
+        end_slot: u64,
+        body: &serde_json::Value,
+    ) -> OracleResult<bool> {
+        let _ = lease;
+        self.insert_digest(start_slot, end_slot, body)
+    }
+
+    /// The connection pool, where there is one.
+    fn pool_state(&self) -> Option<PoolState> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
 
-/// ORACLE's open database. Cheap to clone; every clone shares one
+/// ORACLE's open store, on whichever backend the config selects. A cheap,
+/// cloneable `Arc<dyn OracleStore>`: every clone shares one database (and
+/// its lock, released when the last clone is dropped). Derefs to
+/// [`OracleStore`], so callers write `store.commit_scan(...)`.
+#[derive(Clone)]
+pub struct Store(Arc<dyn OracleStore>);
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Store").field(&self.0).finish()
+    }
+}
+
+impl std::ops::Deref for Store {
+    type Target = dyn OracleStore;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl Store {
+    /// Open the backend `config` selects: [`SqliteOracleStore::open_path`]
+    /// on `config.db_path()`, or [`PostgresOracleStore::open`]. Blocking.
+    pub fn open(config: &OracleConfig) -> OracleResult<Self> {
+        match config.storage().postgres.as_ref() {
+            None => Self::open_path(config.db_path()),
+            Some(settings) => Ok(Self::new(Arc::new(PostgresOracleStore::open(settings)?))),
+        }
+    }
+
+    /// A SQLite store at `path`; see [`SqliteOracleStore::open_path`].
+    pub fn open_path(path: impl AsRef<Path>) -> OracleResult<Self> {
+        Ok(Self::new(Arc::new(SqliteOracleStore::open_path(path)?)))
+    }
+
+    pub fn new(store: Arc<dyn OracleStore>) -> Self {
+        Self(store)
+    }
+
+    /// The trait object itself.
+    pub fn inner(&self) -> &Arc<dyn OracleStore> {
+        &self.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SqliteOracleStore
+// ---------------------------------------------------------------------------
+
+/// The SQLite [`OracleStore`]. Cheap to clone; every clone shares one
 /// connection and the file lock, which is released when the last clone is
 /// dropped.
 #[derive(Clone)]
-pub struct Store {
+pub struct SqliteOracleStore {
+    /// In-process: SQLite is single-instance.
+    leases: Arc<LocalLeaseStore>,
+    instance_id: Arc<str>,
     conn: Arc<Mutex<Connection>>,
     path: Arc<PathBuf>,
     /// Exclusively locked until the last clone is dropped.
     _lock: Arc<File>,
 }
 
-impl std::fmt::Debug for Store {
+impl std::fmt::Debug for SqliteOracleStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store").field("path", &self.path).finish_non_exhaustive()
+        f.debug_struct("SqliteOracleStore").field("path", &self.path).finish_non_exhaustive()
     }
 }
 
-impl Store {
+impl SqliteOracleStore {
     /// Open (or create) `config.db_path()`; see the module docs.
     pub fn open(config: &OracleConfig) -> OracleResult<Self> {
         Self::open_path(config.db_path())
     }
 
-    /// [`Store::open`] on an explicit path. `path`'s parent must exist.
+    /// [`SqliteOracleStore::open`] on an explicit path. `path`'s parent must exist.
     pub fn open_path(path: impl AsRef<Path>) -> OracleResult<Self> {
         let path = path.as_ref().to_path_buf();
         let fail = |operation: &str, err: StoreError| OracleError::store(format!("{operation} {}", path.display()), err);
@@ -841,6 +1144,8 @@ impl Store {
         info!(path = %path.display(), schema_version = version, "store open");
 
         Ok(Self {
+            leases: Arc::new(LocalLeaseStore::new()),
+            instance_id: uuid::Uuid::new_v4().to_string().into(),
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(path),
             _lock: Arc::new(lock),
@@ -880,16 +1185,24 @@ impl Store {
         };
         run(&mut conn).map_err(|err: StoreError| OracleError::store(operation, err))
     }
+}
+
+impl OracleStore for SqliteOracleStore {
+    fn backend(&self) -> StorageBackend {
+        StorageBackend::Sqlite
+    }
+
+    fn leases(&self) -> Arc<dyn LeaseStore> {
+        self.leases.clone()
+    }
+
+    fn instance_id(&self) -> String {
+        self.instance_id.to_string()
+    }
 
     // -- scans --------------------------------------------------------------
 
-    /// Store a scan's anomalies and advance `metric`'s progress to
-    /// `progress_bucket`, all in one transaction. See the module docs for how
-    /// the commit is judged against the stored progress.
-    ///
-    /// Every anomaly is validated first, and every anomaly's bucket must be
-    /// at most `progress_bucket`. Any failure, at any stage, writes nothing.
-    pub fn commit_scan(
+    fn commit_scan(
         &self,
         metric: &str,
         anomalies: &[NewAnomaly],
@@ -899,27 +1212,17 @@ impl Store {
         let scan =
             PreparedScan::new(metric, anomalies, progress_bucket).map_err(|err| OracleError::store(&operation, err))?;
         let commit = self.transaction(&operation, |tx| write_scan(tx, &scan, unix_now_ms()))?;
-        debug!(
-            metric,
-            progress_bucket,
-            inserted = commit.inserted,
-            duplicates = commit.duplicates,
-            progress_advanced = commit.progress_advanced,
-            "scan committed"
-        );
+        log_commit(metric, progress_bucket, &commit);
         Ok(commit)
     }
 
     // -- progress -----------------------------------------------------------
 
-    /// The last bucket `metric` has fully evaluated; `None` before its first
-    /// scan, or after [`Store::reset_progress`].
-    pub fn progress(&self, metric: &str) -> OracleResult<Option<u64>> {
+    fn progress(&self, metric: &str) -> OracleResult<Option<u64>> {
         self.with_conn("read progress", |conn| read_progress(conn, metric))
     }
 
-    /// Every metric's progress, by metric name.
-    pub fn list_progress(&self) -> OracleResult<Vec<DetectorProgress>> {
+    fn list_progress(&self) -> OracleResult<Vec<DetectorProgress>> {
         self.with_conn("list progress", |conn| {
             let mut stmt = conn.prepare("SELECT metric, bucket, updated_at FROM detector_progress ORDER BY metric")?;
             let rows = stmt.query_map([], |row| {
@@ -937,26 +1240,19 @@ impl Store {
         })
     }
 
-    /// Forget `metric`'s progress, so its next scan baselines again. The
-    /// remedy for a ledger reset (see the module docs). Anomalies are kept.
-    /// Returns the progress that was cleared, `None` if there was none.
-    pub fn reset_progress(&self, metric: &str) -> OracleResult<Option<u64>> {
+    fn reset_progress(&self, metric: &str) -> OracleResult<Option<u64>> {
         let cleared = self.transaction("reset progress", |tx| {
             let previous = read_progress(tx, metric)?;
             tx.execute("DELETE FROM detector_progress WHERE metric = ?1", [metric])?;
             Ok(previous)
         })?;
-        if let Some(bucket) = cleared {
-            warn!(metric, bucket, "detector progress reset");
-        }
+        log_reset(metric, cleared);
         Ok(cleared)
     }
 
     // -- anomalies ----------------------------------------------------------
 
-    /// Anomalies matching `filter`, newest bucket first, then newest id
-    /// first. At most `filter.limit` rows, capped at [`MAX_LIST_LIMIT`].
-    pub fn list_anomalies(&self, filter: &AnomalyFilter) -> OracleResult<Vec<Anomaly>> {
+    fn list_anomalies(&self, filter: &AnomalyFilter) -> OracleResult<Vec<Anomaly>> {
         self.with_conn("list anomalies", |conn| {
             let limit = clamp_limit(filter.limit)?;
             let mut clauses = Vec::new();
@@ -991,9 +1287,7 @@ impl Store {
         })
     }
 
-    /// Delete anomalies detected before `unix_ms` (strictly). Returns how many
-    /// were removed. Progress is untouched.
-    pub fn prune_anomalies_before(&self, unix_ms: i64) -> OracleResult<u64> {
+    fn prune_anomalies_before(&self, unix_ms: i64) -> OracleResult<u64> {
         self.with_conn("prune anomalies", |conn| {
             Ok(conn.execute("DELETE FROM anomalies WHERE detected_at < ?1", [unix_ms])? as u64)
         })
@@ -1001,20 +1295,9 @@ impl Store {
 
     // -- digests ------------------------------------------------------------
 
-    /// Store a digest for `start_slot..=end_slot`. `body` must be a JSON
-    /// object of at most [`MAX_DIGEST_BYTES`] serialised. Returns whether a
-    /// new row was created; a range already stored keeps its first body.
-    pub fn insert_digest(&self, start_slot: u64, end_slot: u64, body: &serde_json::Value) -> OracleResult<bool> {
+    fn insert_digest(&self, start_slot: u64, end_slot: u64, body: &serde_json::Value) -> OracleResult<bool> {
         self.with_conn("insert digest", |conn| {
-            let start = to_sql("start_slot", start_slot)?;
-            let end = to_sql("end_slot", end_slot)?;
-            if start_slot > end_slot {
-                return Err(StoreError::invalid(
-                    "end_slot",
-                    format!("{end_slot} is before start_slot {start_slot}"),
-                ));
-            }
-            let body = serialize_object("body", body, MAX_DIGEST_BYTES)?;
+            let (start, end, body) = prepare_digest(start_slot, end_slot, body)?;
             let inserted = conn.execute(
                 "INSERT INTO digests (start_slot, end_slot, body, created_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (start_slot, end_slot) DO NOTHING",
@@ -1024,17 +1307,7 @@ impl Store {
         })
     }
 
-    /// The most recently stored digest.
-    pub fn latest_digest(&self) -> OracleResult<Option<Digest>> {
-        Ok(self.list_digests(1)?.pop())
-    }
-
-    /// Up to `limit` digests (capped at [`MAX_LIST_LIMIT`]), most recently
-    /// stored first.
-    ///
-    /// Ordered by insertion, not by slot: after a ledger reset the newest
-    /// digest covers the lowest slots.
-    pub fn list_digests(&self, limit: usize) -> OracleResult<Vec<Digest>> {
+    fn list_digests(&self, limit: usize) -> OracleResult<Vec<Digest>> {
         self.with_conn("list digests", |conn| {
             let limit = clamp_limit(limit)?;
             let mut stmt = conn.prepare(
@@ -1045,9 +1318,7 @@ impl Store {
         })
     }
 
-    /// Delete digests stored before `unix_ms` (strictly). Returns how many
-    /// were removed.
-    pub fn prune_digests_before(&self, unix_ms: i64) -> OracleResult<u64> {
+    fn prune_digests_before(&self, unix_ms: i64) -> OracleResult<u64> {
         self.with_conn("prune digests", |conn| {
             Ok(conn.execute("DELETE FROM digests WHERE created_at < ?1", [unix_ms])? as u64)
         })
@@ -1055,13 +1326,11 @@ impl Store {
 
     // -- maintenance --------------------------------------------------------
 
-    /// The schema version (`PRAGMA user_version`).
-    pub fn schema_version(&self) -> OracleResult<u32> {
+    fn schema_version(&self) -> OracleResult<u32> {
         self.with_conn("read schema version", |conn| Ok(user_version(conn)?))
     }
 
-    /// Row counts and the anomaly time span, for `/health`.
-    pub fn stats(&self) -> OracleResult<StoreStats> {
+    fn stats(&self) -> OracleResult<StoreStats> {
         self.with_conn("read store stats", |conn| {
             let count = |table: &str| -> Result<u64, StoreError> {
                 let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))?;
@@ -1072,6 +1341,7 @@ impl Store {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
             Ok(StoreStats {
+                backend: StorageBackend::Sqlite,
                 schema_version: user_version(conn)?,
                 anomalies: count("anomalies")?,
                 detectors: count("detector_progress")?,
@@ -1157,7 +1427,7 @@ fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
     Ok(target)
 }
 
-const ANOMALY_COLUMNS: &str =
+pub(crate) const ANOMALY_COLUMNS: &str =
     "id, metric, subject, bucket, start_slot, end_slot, kind, value, baseline, scale, score, detail, detected_at";
 
 fn read_anomaly(row: &Row<'_>) -> rusqlite::Result<Result<Anomaly, StoreError>> {
@@ -1165,30 +1435,16 @@ fn read_anomaly(row: &Row<'_>) -> rusqlite::Result<Result<Anomaly, StoreError>> 
     let kind: String = row.get(6)?;
     let detail: Option<String> = row.get(11)?;
     let (bucket, start_slot, end_slot): (i64, i64, i64) = (row.get(3)?, row.get(4)?, row.get(5)?);
-    let build = || -> Result<Anomaly, StoreError> {
-        let kind = AnomalyKind::from_name(&kind)
-            .ok_or_else(|| StoreError::storage(format!("anomaly {id} has unknown kind {kind:?}")))?;
-        let detail = detail
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(|err| StoreError::storage(format!("anomaly {id} has unreadable detail: {err}")))?;
-        Ok(Anomaly {
-            id,
-            metric: row.get(1)?,
-            subject: row.get(2)?,
-            bucket: from_sql("bucket", bucket)?,
-            start_slot: from_sql("start_slot", start_slot)?,
-            end_slot: from_sql("end_slot", end_slot)?,
-            kind,
-            value: row.get(7)?,
-            baseline: row.get(8)?,
-            scale: row.get(9)?,
-            score: row.get(10)?,
-            detail,
-            detected_at: row.get(12)?,
-        })
-    };
-    Ok(build())
+    Ok(build_anomaly(
+        id,
+        row.get(1)?,
+        row.get(2)?,
+        (bucket, start_slot, end_slot),
+        &kind,
+        (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
+        detail,
+        row.get(12)?,
+    ))
 }
 
 fn read_digest(row: &Row<'_>) -> rusqlite::Result<Result<Digest, StoreError>> {
@@ -1196,17 +1452,7 @@ fn read_digest(row: &Row<'_>) -> rusqlite::Result<Result<Digest, StoreError>> {
     let (start_slot, end_slot): (i64, i64) = (row.get(1)?, row.get(2)?);
     let body: String = row.get(3)?;
     let created_at: i64 = row.get(4)?;
-    let build = || -> Result<Digest, StoreError> {
-        Ok(Digest {
-            id,
-            start_slot: from_sql("start_slot", start_slot)?,
-            end_slot: from_sql("end_slot", end_slot)?,
-            body: serde_json::from_str(&body)
-                .map_err(|err| StoreError::storage(format!("digest {id} has an unreadable body: {err}")))?,
-            created_at,
-        })
-    };
-    Ok(build())
+    Ok(build_digest(id, start_slot, end_slot, &body, created_at))
 }
 
 #[cfg(test)]
@@ -1348,7 +1594,7 @@ mod tests {
     #[test]
     fn a_constraint_violation_is_an_error_not_a_duplicate() {
         let dir = TempDir::new();
-        let store = Store::open_path(dir.db()).unwrap();
+        let store = SqliteOracleStore::open_path(dir.db()).unwrap();
         let mut scan = PreparedScan::new("m", &[anomaly("", 1)], 1).unwrap();
         // Bypass validation: NaN is bound as NULL into a NOT NULL column.
         scan.rows[0].score = f64::NAN;
@@ -1374,7 +1620,7 @@ mod tests {
     #[test]
     fn the_schema_refuses_what_validation_refuses() {
         let dir = TempDir::new();
-        let store = Store::open_path(dir.db()).unwrap();
+        let store = SqliteOracleStore::open_path(dir.db()).unwrap();
         let insert = |columns: &str, values: &str| {
             store.with_conn("t", |conn| {
                 Ok(conn.execute(
@@ -1414,7 +1660,7 @@ mod tests {
         let (Some(dir), Ok(stage)) = (std::env::var_os(CRASH_DIR_VAR), std::env::var(CRASH_STAGE_VAR)) else {
             return;
         };
-        let store = Store::open_path(Path::new(&dir).join("oracle.db")).unwrap();
+        let store = SqliteOracleStore::open_path(Path::new(&dir).join("oracle.db")).unwrap();
         let scan = PreparedScan::new("m", &[anomaly("a", 2), anomaly("b", 2), anomaly("", 2)], 2).unwrap();
         let _ = store.transaction("crash", |tx| {
             let now = unix_now_ms();
@@ -1439,7 +1685,7 @@ mod tests {
     fn crash_at(stage: &str) -> (Option<i64>, i64) {
         let dir = TempDir::new();
         {
-            let store = Store::open_path(dir.db()).unwrap();
+            let store = SqliteOracleStore::open_path(dir.db()).unwrap();
             store.commit_scan("m", &[anomaly("", 1)], 1).unwrap();
         }
         let output = Command::new(std::env::current_exe().unwrap())
@@ -1451,7 +1697,7 @@ mod tests {
         assert!(!output.status.success(), "the child must have aborted at {stage}: {output:?}");
 
         // The child's lock died with it; reopening runs WAL recovery.
-        let store = Store::open_path(dir.db()).unwrap();
+        let store = SqliteOracleStore::open_path(dir.db()).unwrap();
         let reopened = state(&dir.db(), "m");
         // Whatever survived, the store is consistent and usable.
         let integrity: String = store
@@ -1479,7 +1725,7 @@ mod tests {
     #[test]
     fn a_panic_mid_scan_rolls_back_and_the_store_stays_usable() {
         let dir = TempDir::new();
-        let store = Store::open_path(dir.db()).unwrap();
+        let store = SqliteOracleStore::open_path(dir.db()).unwrap();
         store.commit_scan("m", &[anomaly("", 1)], 1).unwrap();
         let scan = PreparedScan::new("m", &[anomaly("x", 2)], 2).unwrap();
 

@@ -26,6 +26,10 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros
 # Registry: saved queries, alerts and the webhook outbox in one SQLite file,
 # so an alert's progress and its outbox row commit in one transaction.
 rusqlite.workspace = true
+# Opt-in PostgreSQL backend (`*_STORAGE=postgres`).
+postgres.workspace = true
+r2d2.workspace = true
+r2d2_postgres.workspace = true
 uuid.workspace = true
 # Alert engine: `LensApi` is used as `Arc<dyn LensApi>`, which needs boxed
 # async methods; shutdown is a `CancellationToken`.

@@ -92,6 +92,19 @@ flate2 = "1.1.10"
 # so the build needs no system libsqlite3.
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 uuid = { version = "1.29.0", features = ["v4"] }
+# Opt-in PostgreSQL storage (FORGE and ORACLE). Synchronous client, pooled by
+# r2d2; `NoTls` only (see each crate's README).
+postgres = "0.19"
+r2d2 = "0.8"
+r2d2_postgres = "0.18"
+
+# gRPC slot stream (PRISM). 17 / 14 are the releases built on the same
+# solana-pubkey 4.x the pins above resolve to, so `cargo tree -d` gains no
+# second Solana or tonic version. The proto crate vendors its own `protoc`.
+yellowstone-grpc-client = "17.0.0"
+yellowstone-grpc-proto = "14.0.1"
+# `Stream` / `Sink` of the gRPC subscription. Already in the build.
+futures-util = { version = "0.3.34", features = ["sink"] }
 
 # Async
 tokio = { version = "1.53.3", features = ["time"] }

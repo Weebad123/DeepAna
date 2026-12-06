@@ -17,10 +17,21 @@
 //! A crash at any step leaves either the old checkpoint or the new one,
 //! never a mix. A temp file left behind by a crash is ignored by
 //! [`CheckpointStore::load`] and overwritten by the next save.
+//!
+//! # A shared checkpoint
+//!
+//! A local file cannot be the resume position of several FORGE instances.
+//! On the PostgreSQL backend the checkpoint is a row instead
+//! ([`CheckpointStore::shared`] over a [`CheckpointBackend`]): the same
+//! fields, read and written only by the instance holding the alert engine's
+//! lease, the lease being checked in the same transaction. A save can carry
+//! the engine target it covers, stored in that transaction too. The file
+//! form, and everything about it above, is what SQLite keeps.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -58,7 +69,7 @@ impl Checkpoint {
     }
 
     /// Why this checkpoint cannot be right, if it cannot.
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if (self.last_id == 0) != (self.byte_offset == 0) {
             return Err(format!(
                 "last_id {} and byte_offset {} must both be 0 or both be non-zero",
@@ -86,16 +97,55 @@ pub(crate) fn unix_now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
-/// Loads and atomically saves a [`Checkpoint`] at one path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A checkpoint kept somewhere other than a local file; see the
+/// [module docs](self#a-shared-checkpoint).
+pub trait CheckpointBackend: Send + Sync + std::fmt::Debug {
+    /// The saved checkpoint, `None` before the first save.
+    fn load(&self) -> ForgeResult<Option<Checkpoint>>;
+
+    /// Durably replace the saved checkpoint. With an `engine_target`, raise
+    /// the stored engine target to it in the same transaction.
+    fn save(&self, checkpoint: &Checkpoint, engine_target: Option<u64>) -> ForgeResult<()>;
+}
+
+/// What [`CheckpointStore::path`] shows for a shared checkpoint.
+pub const SHARED_CHECKPOINT_LABEL: &str = "postgres:forge_checkpoint";
+
+/// Loads and atomically saves a [`Checkpoint`]: at one path, or through a
+/// [`CheckpointBackend`].
+#[derive(Debug, Clone)]
 pub struct CheckpointStore {
     path: PathBuf,
+    shared: Option<Arc<dyn CheckpointBackend>>,
 }
+
+impl PartialEq for CheckpointStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && match (&self.shared, &other.shared) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for CheckpointStore {}
 
 impl CheckpointStore {
     /// A store for the checkpoint file at `path`. Its directory must exist.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self { path: path.into(), shared: None }
+    }
+
+    /// A store over `backend` instead of a file.
+    pub fn shared(backend: Arc<dyn CheckpointBackend>) -> Self {
+        Self { path: PathBuf::from(SHARED_CHECKPOINT_LABEL), shared: Some(backend) }
+    }
+
+    /// Whether the checkpoint is shared between instances (not a file).
+    pub const fn is_shared(&self) -> bool {
+        self.shared.is_some()
     }
 
     /// `forge.checkpoint.json` in the directory of [`ForgeConfig::db_path`].
@@ -125,6 +175,15 @@ impl CheckpointStore {
     ///
     /// Any other read failure is a [`ForgeError::IoError`].
     pub fn load(&self) -> ForgeResult<Option<Checkpoint>> {
+        if let Some(backend) = &self.shared {
+            let Some(checkpoint) = backend.load()? else {
+                return Ok(None);
+            };
+            checkpoint
+                .validate()
+                .map_err(|reason| ForgeError::changelog(self.shown(), format!("invalid checkpoint: {reason}")))?;
+            return Ok(Some(checkpoint));
+        }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -141,6 +200,17 @@ impl CheckpointStore {
     /// Durably replace the saved checkpoint with `checkpoint`. On error the
     /// previous checkpoint is still the one [`Self::load`] returns.
     pub fn save(&self, checkpoint: &Checkpoint) -> ForgeResult<()> {
+        self.save_with_target(checkpoint, None)
+    }
+
+    /// [`Self::save`], and for a shared checkpoint raise the stored engine
+    /// target to `engine_target` in the same transaction. A file checkpoint
+    /// ignores the target (the engine stores it on its own, as it always
+    /// has).
+    pub fn save_with_target(&self, checkpoint: &Checkpoint, engine_target: Option<u64>) -> ForgeResult<()> {
+        if let Some(backend) = &self.shared {
+            return backend.save(checkpoint, engine_target);
+        }
         let json = serde_json::to_vec_pretty(checkpoint).expect("Checkpoint is always JSON-serialisable");
         let temp = self.temp_path();
         let temp_shown = temp.display().to_string();

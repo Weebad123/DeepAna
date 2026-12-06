@@ -2,7 +2,7 @@
 //!
 //! [`ChangeLog`] is the sink every producer writes to (the gap handler for
 //! `Skip`, the ingestor's writer task for `New`, the finality poller for
-//! `Final`). Implementations decide where the events go; [`LocalChangeLog`]
+//! `Final`, the backfill for `Backfill`). Implementations decide where the events go; [`LocalChangeLog`]
 //! appends them to a JSON-lines file that FORGE tails.
 //!
 //! | File        | Holds                                                  |

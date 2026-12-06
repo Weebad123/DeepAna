@@ -81,8 +81,97 @@ installs a tracing subscriber: a host calls `Oracle::start` and serves
 | `ORACLE_ANOMALY_THRESHOLD` | `3.5` | finite decimal, `1.0..=20.0` |
 | `ORACLE_DETECT_ENABLED` | `true` | `true` or `false` |
 | `ORACLE_LOG_LEVEL` | `info` | `error` `warn` `info` `debug` `trace` |
+| `ORACLE_STORAGE` | `sqlite` | `sqlite` or `postgres` |
+| `ORACLE_DATABASE_URL` | none | PostgreSQL URL or `key=value` string; required with `postgres`, refused with `sqlite` |
+| `ORACLE_PG_POOL_SIZE` | `8` | `1..=64` |
+| `ORACLE_PG_STATEMENT_TIMEOUT_MS` | `30000` | `100..=600000` |
+| `ORACLE_LEASE_TTL_MS` | `15000` | `1000..=300000`; PostgreSQL only |
+| `ORACLE_HEARTBEAT_INTERVAL_MS` | a third of the lease TTL | `100..=` half the lease TTL; PostgreSQL only |
 
 A variable that is set but blank is rejected rather than treated as unset.
+
+### Storage backends
+
+SQLite is the default and needs nothing: one file at `ORACLE_DB_PATH`, guarded
+by the sidecar `ORACLE_DB_PATH.lock` so a second ORACLE cannot open it.
+
+`ORACLE_STORAGE=postgres` keeps the same tables (column for column; migrations
+in `oracle/migrations/postgres/`) in the database `ORACLE_DATABASE_URL` names.
+Behaviour, the HTTP API and error statuses are the same as on SQLite for one
+running instance; the conformance and parity tests check this. Unlike SQLite,
+PostgreSQL may be shared by several instances: see
+[Several instances](#several-instances-postgresql-only).
+
+* `ORACLE_DB_PATH` and its lock file are not used, and nothing keeps a second
+  ORACLE off the database: that is the point.
+* Migrations run at startup under `pg_advisory_lock`, each in its own
+  transaction, recorded in `schema_migrations(version, applied_at)`. A
+  schema newer than the binary is refused.
+* Give ORACLE its own database (or schema, with
+  `?options=-csearch_path%3Doracle` in the URL). A schema holding tables that
+  are not ORACLE's, FORGE's included, is refused.
+* Each pooled connection runs with `statement_timeout = ORACLE_PG_STATEMENT_TIMEOUT_MS`;
+  a timed-out statement is a storage error (500) and writes nothing.
+* Connections are made without TLS: a URL requiring it (`sslmode=require`)
+  fails at startup. Use a trusted network.
+* The URL (and its password) is never logged, never shown in `Debug`
+  output, and never repeated in an error. PostgreSQL errors are reduced to
+  their SQLSTATE and primary message, without the `DETAIL` that would repeat
+  row values.
+* `/health` reports the backend and the schema version. The PostgreSQL
+  schema version runs ahead of SQLite's: its later migrations add the
+  coordination tables, which SQLite does not have.
+
+### Several instances (PostgreSQL only)
+
+Run as many ORACLE instances against one PostgreSQL database as you like,
+all with the same configuration. SQLite stays single-instance, behind its
+lock file, exactly as before.
+
+| | Runs on |
+|---|---|
+| HTTP API (queries, profiles, quality, reading anomalies and digests) | every instance |
+| Each detector | one instance at a time: the holder of `detector/<id>` |
+| The digest scheduler | one instance at a time: the holder of `digest_scheduler` |
+
+Different detectors may run on different instances. An instance that does
+not hold a detector's lease reports it as `Standby` and follows its stored
+progress; likewise the digester. The in-process turn lock is still there,
+underneath the lease.
+
+Each instance heartbeats into `instances` every
+`ORACLE_HEARTBEAT_INTERVAL_MS`; a row three heartbeats old is dead. A lease
+lasts `ORACLE_LEASE_TTL_MS` without renewal, by the database's clock. An
+instance that stops cleanly releases its leases and another takes them at
+once; one that dies is replaced within one TTL, and the work resumes from
+the stored progress. Give every instance the same `ORACLE_LEASE_TTL_MS`.
+
+Holding a lease in memory is never enough to write. `commit_scan` and
+`insert_digest` check the lease inside their own transaction, by the
+database's clock. An instance frozen past its TTL that wakes mid-turn
+commits nothing and goes to standby. Underneath, the store still judges
+every scan against the stored progress, as it always has.
+
+Enabling and disabling a detector is still per instance and in memory: a
+detector disabled on one instance gives its lease up there and runs on
+another instance where it is enabled. Disable it everywhere to stop it.
+`reset_progress` may be called on any instance.
+
+`/health` gains a `coordination` object: `instance_id`, every lease this
+instance wants with `held`, `age_ms`, `epoch` and `holder`,
+`live_instances`, `lease_takeovers` and the connection `pool`. `/metrics`
+gains `oracle_lease_held{name}`, `oracle_lease_age_seconds{name}`,
+`oracle_lease_takeovers_total` and `oracle_pool_connections{state}`, and
+`Standby` as a detector and digest state. None of this appears on SQLite.
+
+**Upgrading** from the single-instance PostgreSQL build: stop the old
+instance first. A new ORACLE refuses to start while an old one is running
+on the database, and an old one refuses the new schema version.
+
+Tests: set `DEEPANA_TEST_DATABASE_URL` to a `postgres://` URL of a role that
+may `CREATE DATABASE`, and every PostgreSQL test runs on its own throwaway
+database. Unset, they are skipped with a note; `DEEPANA_REQUIRE_PG=1` makes
+that a failure.
 
 ## API
 

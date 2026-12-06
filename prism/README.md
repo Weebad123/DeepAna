@@ -30,19 +30,21 @@ downstream systems.
 
 | Module | What it does |
 |--------|--------------|
-| `types` | The shared contracts. `udm` defines the four row types (`DeepAnaSlot`, `DeepAnaTransaction`, `DeepAnaInstruction`, `DeepAnaTokenTransfer`) and their Arrow schemas. `event` defines `ChangeEvent` (`New`, `Skip`, `Final`, `Correction`) and `EventEnvelope`, the numbered form the change log stores. `error` defines `PrismError`, the single error type every module returns. |
+| `types` | The shared contracts. `udm` defines the four row types (`DeepAnaSlot`, `DeepAnaTransaction`, `DeepAnaInstruction`, `DeepAnaTokenTransfer`) and their Arrow schemas. `event` defines `ChangeEvent` (`New`, `Skip`, `Final`, `Correction`, `Backfill`) and `EventEnvelope`, the numbered form the change log stores. `error` defines `PrismError`, the single error type every module returns. |
 | `adapter` | The boundary with the chain. `ChainAdapter` is the chain-agnostic trait (tip, block, block header, block list, accounts). `SolanaAdapter` implements it, adding rate limiting, retries and error mapping; a block header is a `getBlock` with `transactionDetails: none`. |
 | `slot_processor` | Takes one slot number to one processed slot. `SlotFetcher` fetches the block with retries. `GapHandler` records skipped or unreachable slots as `Skip` events and in an audit log. |
 | `normalizer` | Splits a raw block into a slot row, transaction rows and a flattened list of instruction rows (inner instructions included), and reads every transaction's `preTokenBalances` / `postTokenBalances` into `TokenBalanceChange`s (not a table: they feed the account resolver). v0 transactions resolve instruction accounts and token balances against the full key list: static keys, then the lookup-table addresses from `meta.loadedAddresses`. A block is normalized in full or not at all. |
 | `decoder` | `DecoderRegistry` routes each instruction to the decoders registered for its program. `SplTokenDecoder` handles SPL Token and Token-2022 and produces token transfer rows. `SystemDecoder` decodes System program instructions (SOL transfers, account creation, nonces) and `MemoDecoder` memo text; see [Built-in decoders](#built-in-decoders). `AnchorDecoder` decodes any Anchor program from its IDL, `emit_cpi!` events included. |
 | `account_resolver` | Completes token transfer rows: mint (for a plain `Transfer`), decimals and both owners come first from the transaction's own token balances (`TokenAccountIndex`), with no request; only transfers whose decimals are still unknown fall back to reading the mint account over RPC. `MintCache` ensures each mint is fetched from the RPC only once and remembers recent misses for a while. |
 | `commitment` | Tracks the boundary between `confirmed` and `finalized` slots and emits a `Final` event whenever the finalized watermark advances. `CommitmentTracker::spawn_persistent` keeps the watermark in `finality.json`, so a restart knows finality before its first poll and resumes announcing where it stopped. The tables have no `is_finalized` column (the schema is fixed): a row is final when its `slot` is at or below the latest `Final` watermark. |
-| `storage` | `Storage` is the backend trait. `ParquetWriter` buffers rows in memory and on each flush writes one file per table. `PartitionKey` computes the file paths. Flushes are all-or-nothing, and `rollback` removes slots at or above a given slot (e.g. after a fork). |
+| `storage` | `Storage` is the backend trait. `ParquetWriter` buffers rows in memory and on each flush writes one file per table. `PartitionKey` computes the file paths. Flushes are all-or-nothing, and `rollback` removes slots at or above a given slot (e.g. after a fork). `ParquetWriter::rollback_range` is the range-limited form the backfill recovers with: it deletes only files whose name range lies inside the given range. |
 | `compaction` | `Compactor` merges runs of settled flush files into files of about `target_bytes`, in their own `date=` directory, and (optionally) deletes old days. Runs as a background task next to the ingestor; best-effort. See [Compaction and retention](#compaction-and-retention). |
 | `changelog` | `ChangeLog`, the sink every change event goes through: `emit` records an event and returns its id, `flush` makes everything recorded durable. Three producers publish to it: the gap handler (`Skip`, as soon as a slot is found skipped or unreachable), the ingestor's writer task (`New`, one per slot once its files are on disk) and the commitment tracker (`Final`). `LocalChangeLog` appends them to `{data_dir}/changelog.jsonl`, see [The change log file](#the-change-log-file). |
 | `reconcile` | Checks finalized slots on disk against the finalized chain. `Reconciler` runs passes on a timer, classifies each slot of a window as ok, `orphaned`, `mismatched`, `missing`, `false_skip` or `unlogged_skip`, and when two passes agree asks the ingestor (through `Rewind`) to re-ingest from the lowest wrong slot, announcing it as a `Correction`. State lives in `reconcile.json`. See [Reconciliation](#reconciliation). |
 | `metadata` | Token name, symbol and URI from each mint's Metaplex metadata account, off the hot path. The writer task hints the mints of every flushed transfer; `MetadataEnricher` batches them, reads the accounts at the derived PDA (`pda`), validates them strictly (`parse`) and writes one row per mint, once, to `token_metadata` (`writer`). See [Token metadata](#token-metadata). |
-| `ingestor` | The orchestration layer. It builds and owns the slot processor, decoder registry, account resolver and `ParquetWriter`, and runs them as two Tokio tasks joined by a bounded channel of `ProcessedSlot`s: *process* (fetch, normalize, decode, resolve) and *writer* (append, flush, announce, move the cursor). It persists an `IngestorCursor` so a restart resumes after the last flushed slot. It also builds the Helius-backed adapter. See [Running the ingestor](#running-the-ingestor). |
+| `ingestor` | The orchestration layer. It builds and owns the slot processor, decoder registry, account resolver and `ParquetWriter`, and runs them as two Tokio tasks joined by a bounded channel of `ProcessedSlot`s: *process* (fetch, normalize, decode, resolve) and *writer* (append, flush, announce, move the cursor). It persists an `IngestorCursor` so a restart resumes after the last flushed slot. It also builds the Helius-backed adapter. The process task learns the tip from a `SlotSource` (`ingestor::slot_source`): `PollingSlotSource` by default. See [Running the ingestor](#running-the-ingestor). |
+| `stream` | `GrpcSlotSource`, a `SlotSource` woken by a Yellowstone-style gRPC slot subscription instead of a timer, with a fallback to polling. See [Slot sources](#slot-sources). |
+| `backfill` | `Backfill`, a one-shot pipeline that fills historical, finalized slot ranges chunk by chunk, resumably, without touching the cursor or any file it did not write. See [Backfill](#backfill). |
 
 
 
@@ -87,7 +89,9 @@ When something goes wrong:
 | `Final` | commitment tracker | When the finalized watermark advances: one event per newly finalized watermark, then one change log flush per poll. |
 | `Correction` | ingestor, for the reconciler | Once the pipeline has stopped for a rewind, before anything is deleted: `from_slot`, `to_slot`, `reason` (the most severe present: `orphaned`, then `mismatched`, then `missing`, then `false_skip`) and `affected` (how many slots were wrong). Every file at or above `from_slot` is deleted and those slots re-announced with fresh `New` / `Skip` events: every `New` / `Skip` for a slot at or above `from_slot` after the correction is from the re-ingest. |
 
-Delivery is at least once: a `New` or `Correction` event can repeat after a restart. A
+| `Backfill` | backfill | Once per committed chunk of historical slots, after its files are on disk: `from_slot`, `to_slot` and `rows` (rows written across all tables; 0 when the chain produced no block in the range). The slots of a backfilled range get no `New` and no `Skip` events. |
+
+Delivery is at least once: a `New`, `Correction` or `Backfill` event can repeat after a restart. A
 `Skip` can arrive before the `New` events of earlier slots that are still
 buffered, so consumers that need strict slot order should sort by slot.
 
@@ -157,6 +161,7 @@ decoder, what it decoded and what it claimed and failed on:
   cursor.json           resume point: last processed and last flushed slot
   skipped_slots.log     one line per skip: {unix_time},{slot},{reason}
   reconcile.json        reconciler state: progress, strikes, attempts, rewinds
+  backfill.json         backfill ledger: completed chunks and the one in progress
   finality.json         finalized watermark and last announced Final (persistent tracker)
   solana/
     slots/date=YYYY-MM-DD/slots_{from}_{to}.parquet
@@ -170,6 +175,126 @@ Slot ranges include both ends. The date is the UTC day of the first slot in
 the batch. `token_metadata` is the exception: it is not keyed by slot, its
 date is the day of the write, and rollback never enters it. List-shaped and decoded columns are stored as JSON strings, so
 any Parquet reader can open the files.
+
+## Slot sources
+
+The process task asks a `SlotSource` two things: what is the newest slot
+(`tip`), and wake me when that may have changed (`wait`). It still reads
+every slot from its own position up to the tip, one by one, so a source can
+change *when* PRISM looks, never *which* slots it reads: no source can
+create a gap.
+
+| Source | `tip` | `wait` |
+|--------|-------|--------|
+| `PollingSlotSource` (default) | `get_tip` on the adapter | sleeps `tip_poll_interval` (400 ms) |
+| `GrpcSlotSource` | `get_tip` on the adapter | returns when the stream announces a confirmed slot |
+
+Without `Ingestor::with_slot_source` the ingestor behaves exactly as it did
+before the seam existed.
+
+`GrpcSlotSource` subscribes to slot updates at `confirmed` on a
+Yellowstone-style gRPC endpoint (`yellowstone-grpc-client`):
+
+- **The stream is a hint, the RPC is the truth.** Blocks come from the RPC
+  node, and the stream's node can be ahead of it. The tip is therefore
+  always read from the RPC node when the stream says a slot exists, and the
+  stream's slot number is never used, not even to compare. When a slot is
+  announced and the RPC node's tip has not moved yet, the tip is read again
+  after 50 ms, then 100 ms, doubling up to the poll interval (or at once
+  when another slot is announced) until it moves. A stream that leads the
+  RPC node therefore costs a few tip reads per slot instead of one.
+- **No replay.** `from_slot` is never set. Slots missed while disconnected
+  are read from the cursor's position like any others.
+- **Keepalive.** Every server ping is answered.
+- **Stall watchdog.** No frame for the stall timeout on an open connection
+  marks the source *stale* and drops the connection; so do a failed
+  connect, a stream error and a close. Reconnects back off from 500 ms to
+  10 s.
+- **Never quiet.** While stale, `wait` is the polling source's sleep. The
+  first frame after a reconnect makes the source live again. Even while
+  live, a wait ends after two poll intervals (or the stall timeout, if
+  shorter), so a stream that has gone silent delays a slot by at most that
+  much before the watchdog fires.
+
+`lens` and `deepana` turn it on from the environment:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PRISM_GRPC_ENDPOINT` | unset: poll | `http://` or `https://` URL of the gRPC endpoint |
+| `PRISM_GRPC_X_TOKEN` | none | sent as the `x-token` header |
+| `PRISM_STREAM_STALL_SECS` | `5` | stall timeout, whole seconds above 0 |
+| `PRISM_CLUSTER` | `devnet` | the cluster the Helius RPC adapter reads: `devnet`, `mainnet` (`mainnet-beta`) or `staked-mainnet`. The gRPC endpoint must be on the same cluster. |
+
+`GrpcSlotSource::stats()` reports whether the source is stale, the stream's
+latest slot, and counts of frames, pings answered, connects, disconnects
+and stalls.
+
+## Backfill
+
+`Backfill` fills a range of historical slots the live pipeline never saw:
+
+```rust
+let config = BackfillConfig::new(from_slot, to_slot);   // concurrency 8, chunk_slots 1000,
+                                                        // max_buffered_slots 4 * concurrency
+let plan = Backfill::plan(&data_dir, &config)?;         // read-only: holes, chunks, RPC estimate
+let mut backfill = Backfill::new(adapter, changelog, &data_dir, config)?;
+let report = backfill.run(&shutdown).await?;
+```
+
+From the command line it is `deepana backfill`; see `deepana/README.md`.
+
+It is a separate pipeline, not a mode of the ingestor. `Ingestor::run`
+resumes from the cursor (a cursor with history ignores `start_slot`) and
+starts by rolling back every file at or above its first slot, in the whole
+data directory; neither can be pointed at a range. The cursor has one
+processed edge and one flush edge that only move forward. So the backfill
+uses neither `Ingestor::run`, nor `rollback`, nor the cursor.
+
+- **Finalized only.** `to_slot` must be at or below the finalized tip, and
+  the block list and every block are read at `finalized`.
+- **Only what the RPC node still has.** A node answers a block list for a
+  range it has pruned with "no blocks", which would be committed as such.
+  Before the first chunk, the lowest slot to be read is asked for on its
+  own (a block header): unless the answer is a block or "skipped", the run
+  is refused.
+- **Holes only.** A slot is left alone when it is inside the `{from}_{to}`
+  name range of any existing data file, when the ledger says an earlier
+  backfill committed it, or when it is at or above the cursor's resume point
+  (the live pipeline's, which would delete it on its next start). What is
+  left are the holes; cut into `chunk_slots` pieces they are the chunks.
+  File names decide, not contents: the compactor and LENS treat a file
+  whose range lies inside another's as superseded, so a hole that a merged
+  file's name spans cannot be filled.
+- **Per chunk.** One `getBlocks` names the slots that hold a block. Those
+  are fetched `concurrency` at a time (all through the adapter's one rate
+  limiter), normalized, decoded and resolved exactly as the live pipeline
+  does, and appended in slot order. At most `max_buffered_slots` blocks are
+  fetched and not yet appended. The chunk is flushed as one file per table,
+  so a chunk's rows are in memory until then: with large blocks (mainnet)
+  lower `chunk_slots`.
+- **Verify before commit.** Before the flush: every listed slot was
+  fetched and no other, each block's parent is the previous listed block,
+  and no file has appeared in the chunk's range. After it: the files hold
+  the row counts the writer reported, and the `slots` file reads back as
+  the blocks fetched. A chunk that fails leaves nothing behind (it deletes
+  only the files its own flush wrote) and ends the run with the error.
+- **Commit.** Files, then one `Backfill` event made durable, then the
+  ledger. No `New` per slot.
+- **Skips.** `getBlocks` leaves skipped slots out, so they are never
+  fetched: no gap handler runs, no `Skip` event and no skip-log line is
+  written. A listed slot that turns out to have no block fails the chunk.
+- **Resumable.** `backfill.json` lists the completed ranges and the chunk in
+  progress, and is replaced atomically like the cursor. Running the same
+  backfill again skips what is committed. A chunk found in progress (a
+  crash) has its range rolled back with `rollback_range` and is done again,
+  so its event can repeat.
+- **Not next to a live PRISM.** The backfill announces on the change log,
+  which one process holds. That is intended: the compactor that runs with
+  the live pipeline can merge files across a hole at any moment.
+
+After a backfill, delete `backfill.json` only if the backfilled files are
+gone too (for example after retention removed their day): the ledger is
+what stops a range from being fetched twice.
 
 ## Reconciliation
 
@@ -427,7 +552,8 @@ an envelope:
   the original failure. Fix the cause and restart.
 
 `lens --parquet-directory DIR` opens the log at `DIR/changelog.jsonl`, the
-file FORGE reads through `FORGE_CHANGELOG_PATH`.
+file FORGE reads through `FORGE_CHANGELOG_PATH`. FORGE ignores event kinds
+it does not know, `backfill` included.
 
 ## Tests
 
@@ -454,6 +580,20 @@ Two files check the guarantees end to end rather than a module:
   tracker, the lineage and blockhash checks, the ordering of `Correction`
   against re-announcements, and crashes at every step of a rewind with the
   ingestor and the reconciler live together.
+
+- `slot_source_test.rs` shows the default path is unchanged by the
+  `SlotSource` seam (same tip reads, same pauses, same output as an explicit
+  polling source) and that no source can create a gap.
+- `stream_test.rs` drives `GrpcSlotSource` through a scripted stream on
+  Tokio's paused clock and measures wake and end-to-end latency against
+  polling, the stall watchdog, reconnect backoff and a stream that runs
+  ahead of the RPC node.
+- `backfill_test.rs` measures integrity (missing, duplicate, orphan and
+  mismatched rows after RPC faults, a stop, a crash and resumes: zero) and
+  throughput (blocks per second at concurrency 1 and 8), and checks that
+  live files, the cursor and the skip log are never touched.
+
+The measuring tests print their numbers with `-- --nocapture`.
 
 Tests whose names start with `live_` run against Solana devnet through
 Helius RPC

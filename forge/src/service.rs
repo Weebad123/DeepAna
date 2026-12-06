@@ -18,7 +18,8 @@
 //! # Startup
 //!
 //! ```text
-//!   Registry::open (takes the lock) ─► CheckpointStore + ChangelogReader::open
+//!   storage::open (SQLite: lock file; Postgres: advisory lock, migrations, pool)
+//!     ─► CheckpointStore + ChangelogReader::open
 //!     ─► LensClient ─► WebhookService::start ─► AlertEngine (handle taken, run spawned)
 //!     ─► release_final(committed Final slot) ─► AppState
 //! ```
@@ -36,11 +37,23 @@
 //! dispatcher is shut down. [`Forge::wait`] waits for both and returns the
 //! first failure.
 //!
+//! # Several instances
+//!
+//! On PostgreSQL any number of FORGE instances may run against one
+//! database, each started exactly like this. Every one serves the API and
+//! runs a webhook dispatcher; the alert engine evaluates on one of them at
+//! a time, the holder of the `alert_engine` lease (see
+//! [`crate::coordination`] and `alerts/`). When that instance stops, its
+//! [`Coordinator`] releases the lease and another takes over at once; when
+//! it dies, another takes over within one lease TTL. All instances must see
+//! the same change log at `FORGE_CHANGELOG_PATH`.
+//!
 //! # The registry lock
 //!
-//! The [`AppState`] holds the [`Registry`], and every router holds a clone
-//! of the state, so the database lock is held as long as the [`Forge`] or
-//! any router built by [`Forge::router`] is alive. [`Forge::wait`] consumes
+//! The [`AppState`] holds the registry, and every router holds a clone of
+//! the state, so the database lock (the SQLite lock file, or the PostgreSQL
+//! instance lock) is held as long as the [`Forge`] or any router built by
+//! [`Forge::router`] is alive. [`Forge::wait`] consumes
 //! the handle; a host that wants the lock released drops its routers too.
 //!
 //! Dropping a [`Forge`] without calling `wait` cancels its token.
@@ -54,7 +67,13 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::api::{self, AppState};
 use crate::config::{ForgeConfig, ForgeError, ForgeResult};
 use crate::metrics;
-use crate::{AlertEngine, ChangelogReader, CheckpointStore, LensApi, LensClient, Registry, WebhookService};
+use crate::coordination::Coordinator;
+use crate::registry::postgres_registry::ALERT_ENGINE_LEASE;
+use crate::storage::{self, StorageBackend};
+use crate::{AlertEngine, ChangelogReader, CheckpointStore, LensApi, LensClient, WebhookService};
+
+/// This service's `role` in the `instances` table.
+pub const INSTANCE_ROLE: &str = "forge";
 
 /// The alert engine's task name, in [`ForgeError::TaskFailed`].
 pub const ALERT_ENGINE_TASK: &str = "alert_engine";
@@ -88,19 +107,46 @@ impl Forge {
     /// the alert engine. Must be called inside a Tokio runtime.
     pub async fn start(config: ForgeConfig, token: CancellationToken) -> ForgeResult<Self> {
         let config = Arc::new(config);
-        let registry = Arc::new(Registry::open(&config)?);
-        let reader = ChangelogReader::open(&config, CheckpointStore::for_config(&config))?;
+        // Blocking, but brief; the Postgres backend runs its calls off the
+        // runtime itself.
+        let storage = storage::open(&config)?;
+        let registry = storage.registry.clone();
+        // PostgreSQL: this may be one of several instances. A coordinator
+        // keeps its heartbeat and competes for the engine's lease, and the
+        // change-log checkpoint is a row only the lease holder touches, so
+        // the reader is positioned on promotion, not here.
+        let coordinator = match config.storage().backend {
+            StorageBackend::Sqlite => None,
+            StorageBackend::Postgres => Some(Coordinator::new(
+                registry.leases(),
+                registry.instance_id(),
+                INSTANCE_ROLE,
+                config.storage().coordination,
+            )),
+        };
+        let shared_checkpoint =
+            coordinator.as_ref().and_then(|c| registry.shared_checkpoint(&c.claim(ALERT_ENGINE_LEASE)));
+        let reader = match shared_checkpoint {
+            Some(backend) => ChangelogReader::open_deferred(config.changelog_path(), CheckpointStore::shared(backend)),
+            None => ChangelogReader::open(&config, CheckpointStore::for_config(&config))?,
+        };
         let committed_final = reader.highest_final_slot();
         let lens: Arc<dyn LensApi> = Arc::new(LensClient::new(&config)?);
-        let webhook = Arc::new(WebhookService::start(&config, registry.db().clone())?);
+        let webhook = Arc::new(WebhookService::start(&config, storage.handle.clone())?);
 
         let engine = match AlertEngine::new(registry.clone(), reader, lens.clone(), webhook.clone(), &config) {
-            Ok(engine) => engine,
+            Ok(engine) => match &coordinator {
+                Some(coordinator) => engine.with_leadership(coordinator.clone(), ALERT_ENGINE_LEASE),
+                None => engine,
+            },
             Err(err) => {
                 webhook.shutdown().await;
                 return Err(err);
             }
         };
+        if let Some(coordinator) = &coordinator {
+            coordinator.start().await;
+        }
         let handle = engine.handle();
 
         // A child: a failure of ours never cancels the host.
@@ -120,6 +166,10 @@ impl Forge {
         }
 
         let state = AppState::new(registry, lens, webhook.clone(), handle, Arc::clone(&config));
+        let state = match &coordinator {
+            Some(coordinator) => state.with_coordinator(coordinator.clone()),
+            None => state,
+        };
         // Best-effort: it only keeps `/metrics` fresh. Awaited on the way out,
         // as it holds the state (and with it the registry lock).
         let refresher = metrics::spawn_refresher(Arc::clone(&state.health), token.clone(), {
@@ -129,9 +179,15 @@ impl Forge {
                 async move { api::probe(&state).await }
             }
         });
-        let supervisor = tokio::spawn(supervise(engine_task, webhook, refresher, token.clone()));
+        let supervisor = tokio::spawn(supervise(engine_task, webhook, refresher, coordinator, token.clone()));
+        let db_path = match config.storage().backend {
+            StorageBackend::Sqlite => config.db_path().display().to_string(),
+            // Never the connection string.
+            StorageBackend::Postgres => "-".to_owned(),
+        };
         tracing::info!(
-            db_path = %config.db_path().display(),
+            storage = %config.storage().backend,
+            db_path = %db_path,
             changelog_path = %config.changelog_path().display(),
             lens_url = config.lens_url(),
             "FORGE started"
@@ -178,11 +234,15 @@ async fn supervise(
     mut engine: JoinHandle<()>,
     webhook: Arc<WebhookService>,
     refresher: JoinHandle<()>,
+    coordinator: Option<Coordinator>,
     token: CancellationToken,
 ) -> ForgeResult<()> {
     let mut failure = None;
     let mut engine_done = false;
     tokio::select! {
+        // Checked first: once FORGE is told to stop, the engine stopping is
+        // the expected outcome, not a failure, even if both are ready.
+        biased;
         () = token.cancelled() => {}
         joined = &mut engine => {
             engine_done = true;
@@ -204,6 +264,11 @@ async fn supervise(
             tracing::error!(kind = err.kind(), error = %err, "FORGE task failed");
             failure.get_or_insert(err);
         }
+    }
+    // Last: the engine has stopped, so nothing of ours is mid-write. A
+    // clean stop hands the leases over at once instead of after a TTL.
+    if let Some(coordinator) = coordinator {
+        coordinator.shutdown().await;
     }
     failure.map_or(Ok(()), Err)
 }
